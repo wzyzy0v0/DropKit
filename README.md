@@ -1,0 +1,125 @@
+<div align="center">
+
+<img src="assets/logo.png" width="96" alt="DropKit logo">
+
+# DropKit
+
+用一份 TOML 配置描述应用，一条命令打包成单个 Setup.exe —— WinUI 3 图形向导、静默安装与卸载都在一个文件里。
+
+[![Release](https://img.shields.io/github/v/release/wzyzy0v0/DropKit?style=flat-square&color=0078D4)](https://github.com/wzyzy0v0/DropKit/releases)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0078D4?style=flat-square)](LICENSE)
+
+</div>
+
+
+## 界面预览
+
+<p align="center"><img src="docs/screenshot-winui.png" width="840" alt="WinUI 向导欢迎页"></p>
+
+| 组件选择 | 安装进度 |
+| --- | --- |
+| ![组件页](docs/screenshot-winui-components.png) | ![进度页](docs/screenshot-winui-progress.png) |
+| **安装完成** | **深色模式** |
+| ![完成页](docs/screenshot-winui-done.png) | ![深色模式](docs/screenshot-winui-dark.png) |
+| **卸载确认** | **卸载进度** |
+| ![卸载确认页](docs/screenshot-uninstall-confirm.png) | ![卸载进度页](docs/screenshot-uninstall-progress.png) |
+| **卸载完成** | **原生回退向导** |
+| ![卸载完成页](docs/screenshot-uninstall-done.png) | ![原生回退向导](docs/screenshot-fallback.png) |
+
+没有 Windows App Runtime 时自动切换为原生回退界面，版式与 WinUI 版一致，安装和卸载都可完成：
+
+| 回退安装进度 | 回退卸载确认 |
+| --- | --- |
+| ![回退进度页](docs/screenshot-fallback-progress.png) | ![回退卸载确认页](docs/screenshot-fallback-uninstall.png) |
+
+## 下载安装
+
+示例安装包 `HelloSetup.exe` 在 [Releases](https://github.com/wzyzy0v0/DropKit/releases) 下载，直接运行即可体验完整向导。给自己的应用打包见「从源码构建」。
+
+
+卸载可从 Windows 设置的「已安装的应用」进入，也可直接运行安装目录下的 `uninstall.exe`，确认页可勾选保留安装目录中的用户文件。
+
+## 做了什么
+
+### 打包
+
+- 在 `installer.toml` 中声明应用信息、文件、组件、快捷方式、文件关联、URL 协议与自启动项，执行 `dropkit build` 生成单个 `Setup.exe`。
+- 每个文件单独 zstd 压缩并校验 SHA-256，安装包损坏时在安装前明确报错。
+- 安装器本体（stub）约 0.68 MiB，应用数据附加在文件尾部。
+- `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`）。
+
+### 安装向导
+
+- 图形界面优先使用 WinUI 3（Mica 材质、深浅色跟随系统），欢迎、许可协议、组件、目录、安装、完成六步走完。
+- 没有 Windows App Runtime 2.7 或 .NET 10 运行时时，自动切换原生回退界面，流程完整，样式朴素一些。
+- 进度平滑显示，小包不会一闪而过，最短展示 3.5 秒可配置，当前文件看得清；实际安装不拖慢。
+- 界面本身不需要管理员权限，真正写入时才弹 UAC。
+- 打开安装器和卸载器不会弹出终端窗口。
+
+### 安装与卸载
+
+- 默认安装到 `C:\Program Files\<应用名>`，并登记到 Windows「已安装的应用」列表，版本号取自配置。
+- 安装过程记录事务日志，失败时自动回滚，不留半成品。
+- 支持覆盖升级；降级默认拒绝，加 `/allow-downgrade` 后放行。
+- 卸载删除程序文件、快捷方式、注册表项与安装文件夹，开着文件夹卸载也能清理干净；勾选保留时仅删除程序文件，用户文件保留。
+- 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。
+
+### 还没做的（规划中）
+
+- 仅支持系统目录安装与管理员提权，不支持当前用户免提权安装；系统要求 Windows 10 1809 及以上、x64。
+- 依赖项检测接口已预留，自动下载安装依赖尚未实现。
+- 安装包还不能做 Authenticode 代码签名，原因见 [docs/包格式.md](docs/包格式.md)。
+- 自动更新尚未实现，更新 feed 接口已预留。
+- GUI 打包器、配置里声明自定义向导页尚未实现。
+
+## 从源码构建
+
+需要 Rust stable 工具链；构建 WinUI 前端还需要 .NET 10 SDK。
+
+```powershell
+cargo build --release
+```
+
+产物在 `target\release\` 下：`dropkit.exe` 是打包工具，`dropkit-stub.exe` 是安装器本体。给自己的应用写一份 `installer.toml`（字段说明见 [docs/配置schema.md](docs/配置schema.md)，现成例子在 [examples/hello-app](examples/hello-app)），然后：
+
+```powershell
+.\target\release\dropkit.exe validate examples\hello-app\installer.toml
+.\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --out HelloSetup.exe
+```
+
+带 WinUI 界面打包：先发布前端，再加 `--ui-dir`（细节见 [ui/README.md](ui/README.md)）：
+
+```powershell
+dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-contained false -o ui\publish
+.\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out HelloSetup.exe
+```
+
+不加 `--ui-dir` 就是纯静默包，双击走原生回退向导。界面模式、许可协议文本、进度最短展示时长在配置 `[ui]` 段里定；前端与引擎的通信协议见 [docs/前端协议.md](docs/前端协议.md)。
+
+安装器参数（`/` 与 `--` 前缀等价）：
+
+| 参数 | 作用 |
+| --- | --- |
+| `/silent`、`/verysilent` | 静默安装，不弹界面 |
+| `/dir=PATH` | 指定安装目录 |
+| `/log=PATH` | 把安装日志写到指定文件 |
+| `/components=a,b` | 只装列出的组件（必填组件始终会装） |
+| `/uninstall` | 卸载；加 `/silent` 为静默卸载，不加进卸载向导 |
+| `/allow-downgrade` | 允许降级安装，默认拒绝 |
+| `/help` | 显示参数说明 |
+
+退出码：0 成功，1 通用失败，2 参数或配置错误，3 提权失败，4 安装包数据损坏，5 安装或卸载失败已回滚，6 降级被拒绝，7 依赖不满足，3010 成功但需要重启。
+
+跑测试：`cargo test`（Linux 上也能跑引擎测试）；真正的打包、安装、卸载、GUI 自动化验证在 GitHub Actions 的 Windows 流程里。
+
+## 致谢
+
+- 架构设计参考了 FluentSetup、Bach、NativeInstaller 等同类安装器项目。
+- [windows-rs](https://github.com/microsoft/windows-rs)：Rust 调 Win32 API。
+- [Windows App SDK](https://github.com/microsoft/WindowsAppSDK) 与 WinUI 3：图形向导界面。
+- zstd、serde、toml 等 Rust 生态的开源库。
+
+## License
+
+MIT，版权归 wzyzy0v0，见 [LICENSE](LICENSE)。
