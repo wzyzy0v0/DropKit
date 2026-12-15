@@ -1,0 +1,628 @@
+# DropKit Windows 端到端测试：打包示例应用 -> 静默安装 -> 校验 ->
+# 覆盖升级 -> 降级拒绝 -> 卸载零残留 -> 失败回滚无半成品。
+#
+# 注意：本 workflow 在本地未运行过（开发机是 Linux，跑不了 Windows 安装流程），
+# 待仓库建立后首次在 GitHub Actions 上验证。首次跑如果红，先看是哪一步的
+# 退出码或校验对不上，再判断是 workflow 写错还是引擎没做到规格。
+#
+# per-machine 安装需要管理员权限，GitHub 的 windows-latest runner 默认就是
+# 管理员上下文，所以静默安装不需要额外提权处理；安装目录用 /dir= 指到
+# runner 临时目录，避免污染 Program Files、也方便校验残留。
+
+name: windows-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  APP_DISPLAY_NAME: Hello App
+
+jobs:
+  windows-e2e:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # runner.temp 在 workflow 级 env 里不可用，运行时写进 GITHUB_ENV
+      - name: 设置路径环境变量
+        run: |
+          "SETUP_EXE=$env:RUNNER_TEMP\HelloSetup.exe" >> $env:GITHUB_ENV
+          "SETUP_V2_EXE=$env:RUNNER_TEMP\HelloSetup-v2.exe" >> $env:GITHUB_ENV
+          "INSTALL_DIR=$env:RUNNER_TEMP\HelloAppInstall" >> $env:GITHUB_ENV
+          "FAIL_DIR=$env:RUNNER_TEMP\HelloAppFail" >> $env:GITHUB_ENV
+          "GUI_SETUP_EXE=$env:RUNNER_TEMP\HelloSetup.exe" >> $env:GITHUB_ENV
+          "GUI_INSTALL_DIR=$env:RUNNER_TEMP\HelloAppGui" >> $env:GITHUB_ENV
+          "FALLBACK_INSTALL_DIR=$env:RUNNER_TEMP\HelloAppFallback" >> $env:GITHUB_ENV
+          "SCREENSHOT_DIR=$env:RUNNER_TEMP\dropkit-screenshots" >> $env:GITHUB_ENV
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo test
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo test 失败，退出码 $LASTEXITCODE" }
+
+      - name: cargo build --release
+        run: |
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败，退出码 $LASTEXITCODE" }
+          foreach ($exe in @("target\release\dropkit.exe", "target\release\dropkit-stub.exe")) {
+            if (-not (Test-Path $exe)) { throw "构建产物不存在: $exe" }
+            $size = (Get-Item $exe).Length
+            Write-Host "$exe  $size bytes"
+          }
+
+      - name: 校验配置并打包示例应用
+        run: |
+          .\target\release\dropkit.exe validate examples\hello-app\installer.toml
+          if ($LASTEXITCODE -ne 0) { throw "dropkit validate 失败，退出码 $LASTEXITCODE" }
+
+          .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --out $env:SETUP_EXE
+          if ($LASTEXITCODE -ne 0) { throw "dropkit build 失败，退出码 $LASTEXITCODE" }
+          if (-not (Test-Path $env:SETUP_EXE)) { throw "打包产物不存在: $env:SETUP_EXE" }
+          Write-Host "安装包大小: $((Get-Item $env:SETUP_EXE).Length) bytes"
+
+          $inspect = .\target\release\dropkit.exe inspect $env:SETUP_EXE --json
+          if ($LASTEXITCODE -ne 0) { throw "dropkit inspect 失败，退出码 $LASTEXITCODE" }
+          if (-not $inspect) { throw "dropkit inspect --json 没有输出" }
+          # 输出必须是合法 JSON，具体字段不在这里写死校验，字段规格见 docs/包格式.md
+          $null = $inspect | ConvertFrom-Json
+          Write-Host "inspect --json 输出为合法 JSON"
+
+      - name: 静默安装到临时目录
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "install.log"
+          $proc = Start-Process -FilePath $env:SETUP_EXE -Wait -PassThru -ArgumentList @(
+            "/silent",
+            "`"/dir=$env:INSTALL_DIR`"",
+            "`"/log=$log`""
+          )
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            throw "静默安装失败，退出码 $($proc.ExitCode)（期望 0）"
+          }
+          Write-Host "静默安装退出码 0"
+
+      - name: 校验安装结果（文件/状态/卸载器/快捷方式/注册表）
+        run: |
+          $mustExist = @(
+            (Join-Path $env:INSTALL_DIR "hello.txt"),
+            (Join-Path $env:INSTALL_DIR "docs\hello.txt"),
+            (Join-Path $env:INSTALL_DIR ".dropkit\state.json"),
+            (Join-Path $env:INSTALL_DIR "uninstall.exe"),
+            (Join-Path $env:PUBLIC "Desktop\Hello App.lnk"),
+            (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Hello App.lnk")
+          )
+          foreach ($path in $mustExist) {
+            if (-not (Test-Path $path)) { throw "安装后应存在但缺失: $path" }
+            Write-Host "存在: $path"
+          }
+
+          # HKLM 卸载登记：不写死注册表键名，按 DisplayName 找，校验 DisplayVersion
+          $uninstallRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          $entry = Get-ChildItem $uninstallRoot |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DisplayName -eq $env:APP_DISPLAY_NAME } |
+            Select-Object -First 1
+          if (-not $entry) { throw "HKLM 卸载登记里找不到 DisplayName=$env:APP_DISPLAY_NAME" }
+          if ($entry.DisplayVersion -ne "1.0.0") {
+            throw "DisplayVersion 应为配置注入的 1.0.0，实际为 $($entry.DisplayVersion)"
+          }
+          Write-Host "卸载登记 OK: DisplayName=$($entry.DisplayName) DisplayVersion=$($entry.DisplayVersion)"
+
+      - name: 覆盖升级到 1.1.0
+        run: |
+          # 复制示例应用，改版本号并改文件内容，重新打包后装到同一目录
+          $v2src = Join-Path $env:RUNNER_TEMP "hello-app-v2"
+          Copy-Item -Recurse examples\hello-app $v2src
+          $toml = Join-Path $v2src "installer.toml"
+          (Get-Content $toml -Raw) -replace 'version = "1\.0\.0"', 'version = "1.1.0"' |
+            Set-Content $toml -NoNewline
+          if ((Get-Content $toml -Raw) -notmatch 'version = "1\.1\.0"') {
+            throw "示例配置版本号替换失败，检查 examples/hello-app/installer.toml 的 version 写法"
+          }
+          Add-Content (Join-Path $v2src "app\hello.txt") "version 1.1.0 marker"
+
+          .\target\release\dropkit.exe build $toml --stub target\release\dropkit-stub.exe --out $env:SETUP_V2_EXE
+          if ($LASTEXITCODE -ne 0) { throw "打包 1.1.0 失败，退出码 $LASTEXITCODE" }
+
+          $log = Join-Path $env:RUNNER_TEMP "upgrade.log"
+          $proc = Start-Process -FilePath $env:SETUP_V2_EXE -Wait -PassThru -ArgumentList @(
+            "/silent",
+            "`"/dir=$env:INSTALL_DIR`"",
+            "`"/log=$log`""
+          )
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            throw "覆盖升级失败，退出码 $($proc.ExitCode)（期望 0）"
+          }
+
+          $content = Get-Content (Join-Path $env:INSTALL_DIR "hello.txt") -Raw
+          if ($content -notmatch "version 1\.1\.0 marker") { throw "升级后 hello.txt 内容未更新" }
+
+          $uninstallRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          $entry = Get-ChildItem $uninstallRoot |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DisplayName -eq $env:APP_DISPLAY_NAME } |
+            Select-Object -First 1
+          if (-not $entry) { throw "升级后 HKLM 卸载登记丢失" }
+          if ($entry.DisplayVersion -ne "1.1.0") {
+            throw "升级后 DisplayVersion 应为 1.1.0，实际为 $($entry.DisplayVersion)"
+          }
+          Write-Host "覆盖升级 OK: DisplayVersion=1.1.0，文件内容已更新"
+
+      - name: 降级拒绝（1.0.0 装回 1.1.0 之上应退出码 6）
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "downgrade.log"
+          $proc = Start-Process -FilePath $env:SETUP_EXE -Wait -PassThru -ArgumentList @(
+            "/silent",
+            "`"/dir=$env:INSTALL_DIR`"",
+            "`"/log=$log`""
+          )
+          if ($proc.ExitCode -ne 6) {
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            throw "降级应被拒绝且退出码为 6，实际退出码 $($proc.ExitCode)"
+          }
+
+          # 被拒之后已装版本必须原样保留
+          $uninstallRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          $entry = Get-ChildItem $uninstallRoot |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DisplayName -eq $env:APP_DISPLAY_NAME } |
+            Select-Object -First 1
+          if (-not $entry -or $entry.DisplayVersion -ne "1.1.0") {
+            throw "降级被拒后 DisplayVersion 应仍为 1.1.0，实际为 $($entry.DisplayVersion)"
+          }
+          $content = Get-Content (Join-Path $env:INSTALL_DIR "hello.txt") -Raw
+          if ($content -notmatch "version 1\.1\.0 marker") { throw "降级被拒后文件被改动了" }
+          Write-Host "降级拒绝 OK: 退出码 6，已装 1.1.0 原样保留"
+
+      - name: 卸载并校验零残留
+        run: |
+          $uninstaller = Join-Path $env:INSTALL_DIR "uninstall.exe"
+          if (-not (Test-Path $uninstaller)) { throw "卸载器不存在: $uninstaller" }
+          $log = Join-Path $env:RUNNER_TEMP "uninstall.log"
+          $proc = Start-Process -FilePath $uninstaller -Wait -PassThru -ArgumentList @(
+            "/silent",
+            "`"/log=$log`""
+          )
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            throw "卸载失败，退出码 $($proc.ExitCode)（期望 0）"
+          }
+
+          # 卸载器删自己有异步收尾（延迟删除 uninstall.exe 后 rmdir），
+          # 给最多 60 秒等安装文件夹本身完全消失——空目录也不许留。
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $env:INSTALL_DIR) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $env:INSTALL_DIR) {
+            Get-ChildItem -Recurse $env:INSTALL_DIR -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "残留: $($_.FullName)" }
+            throw "卸载后安装文件夹本身仍存在: $env:INSTALL_DIR"
+          }
+          Write-Host "安装文件夹已完全消失（含 .dropkit 状态目录与 uninstall.exe）: $env:INSTALL_DIR"
+
+          $mustBeGone = @(
+            (Join-Path $env:PUBLIC "Desktop\Hello App.lnk"),
+            (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Hello App.lnk")
+          )
+          foreach ($path in $mustBeGone) {
+            if (Test-Path $path) { throw "卸载后快捷方式残留: $path" }
+          }
+
+          $uninstallRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          $entry = Get-ChildItem $uninstallRoot |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DisplayName -eq $env:APP_DISPLAY_NAME } |
+            Select-Object -First 1
+          if ($entry) { throw "卸载后 HKLM 卸载登记残留: DisplayVersion=$($entry.DisplayVersion)" }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app") {
+            throw "卸载后 HKLM 卸载登记键残留: com.example.hello-app"
+          }
+          # 文件关联 / URL 协议 / 开机自启注册表项一并清除
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp"
+          )) {
+            if (Test-Path $key) { throw "卸载后注册表关联键残留: $key" }
+            Write-Host "注册表键已删除: $key"
+          }
+          $runProps = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
+          if ($runProps -and $runProps.PSObject.Properties["Hello App"]) {
+            throw "卸载后开机自启 Run 值残留: Hello App"
+          }
+          Write-Host "卸载零残留 OK: 安装文件夹、快捷方式、HKLM 卸载登记、文件/协议关联、开机自启都已清除"
+
+      - name: 失败回滚（传不存在的组件应失败且无半成品）
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "rollback.log"
+          $proc = Start-Process -FilePath $env:SETUP_EXE -Wait -PassThru -ArgumentList @(
+            "/silent",
+            "`"/dir=$env:FAIL_DIR`"",
+            "/components=does-not-exist",
+            "`"/log=$log`""
+          )
+          # 参数/配置错误按规格退出码 2；静默失败绝不许返回 0
+          if ($proc.ExitCode -ne 2) {
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            throw "不存在的组件应失败且退出码为 2，实际退出码 $($proc.ExitCode)"
+          }
+
+          $halfDone = @(
+            (Join-Path $env:FAIL_DIR "hello.txt"),
+            (Join-Path $env:FAIL_DIR "docs\hello.txt"),
+            (Join-Path $env:FAIL_DIR ".dropkit\state.json"),
+            (Join-Path $env:FAIL_DIR "uninstall.exe"),
+            (Join-Path $env:PUBLIC "Desktop\Hello App.lnk"),
+            (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Hello App.lnk")
+          )
+          foreach ($path in $halfDone) {
+            if (Test-Path $path) { throw "失败回滚后留有半成品: $path" }
+          }
+
+          $uninstallRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+          $entry = Get-ChildItem $uninstallRoot |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DisplayName -eq $env:APP_DISPLAY_NAME } |
+            Select-Object -First 1
+          if ($entry) { throw "失败回滚后 HKLM 卸载登记残留" }
+          Write-Host "失败回滚 OK: 退出码 2，无半成品文件、快捷方式和注册表登记"
+
+      - name: 开机自启注册表项随卸载删除（autostart 启用版）
+        run: |
+          # 示例配置 autostart 默认关；复制一份打开，专门验证 Run 值
+          # 安装时写入、卸载时删除，连同关联键与安装文件夹一起清干净。
+          $autoSrc = Join-Path $env:RUNNER_TEMP "hello-app-autostart"
+          Copy-Item -Recurse examples\hello-app $autoSrc
+          $toml = Join-Path $autoSrc "installer.toml"
+          (Get-Content $toml -Raw) -replace 'enabled = false', 'enabled = true' |
+            Set-Content $toml -NoNewline
+          if ((Get-Content $toml -Raw) -notmatch 'enabled = true') {
+            throw "autostart 启用替换失败，检查 examples/hello-app/installer.toml"
+          }
+          $autoSetup = Join-Path $env:RUNNER_TEMP "HelloSetup-autostart.exe"
+          $autoDir = Join-Path $env:RUNNER_TEMP "HelloAppAutostart"
+          .\target\release\dropkit.exe build $toml --stub target\release\dropkit-stub.exe --out $autoSetup
+          if ($LASTEXITCODE -ne 0) { throw "打包 autostart 版失败，退出码 $LASTEXITCODE" }
+          $p = Start-Process $autoSetup -Wait -PassThru -ArgumentList @(
+            "/silent", "`"/dir=$autoDir`"")
+          if ($p.ExitCode -ne 0) { throw "autostart 版静默安装失败，退出码 $($p.ExitCode)" }
+          $runProps = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+          if (-not $runProps.PSObject.Properties["Hello App"]) {
+            throw "安装后 HKLM Run 里应有开机自启值 Hello App"
+          }
+          Write-Host "开机自启已写入: $($runProps.'Hello App')"
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp",
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app"
+          )) {
+            if (-not (Test-Path $key)) { throw "安装后注册表键应存在但缺失: $key" }
+          }
+          $p = Start-Process (Join-Path $autoDir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 0) { throw "autostart 版卸载失败，退出码 $($p.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $autoDir) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $autoDir) { throw "卸载后安装文件夹本身仍存在: $autoDir" }
+          $runProps = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
+          if ($runProps -and $runProps.PSObject.Properties["Hello App"]) {
+            throw "卸载后开机自启 Run 值残留: Hello App"
+          }
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp",
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app"
+          )) {
+            if (Test-Path $key) { throw "卸载后注册表键残留: $key" }
+          }
+          foreach ($path in @(
+            (Join-Path $env:PUBLIC "Desktop\Hello App.lnk"),
+            (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Hello App.lnk")
+          )) {
+            if (Test-Path $path) { throw "卸载后快捷方式残留: $path" }
+          }
+          Write-Host "autostart 版卸载零残留 OK: Run 值、关联键、卸载登记、快捷方式、安装文件夹全清"
+
+      - name: 真实场景卸载（目录内运行 + cwd 在安装目录 + 文件被锁）
+        run: |
+          # 复现用户本机残留：从设置卸载时 uninstall.exe 在安装目录内
+          # 运行、Explorer 可能正打开该文件夹、杀软可能正扫描文件。
+          # 这里 cwd 设在安装目录、hello.txt 被独占打开模拟锁定，
+          # 卸载后安装文件夹与 HKLM 项必须消失（清理助手重试删除）。
+          $realDir = Join-Path $env:RUNNER_TEMP "HelloAppRealUninstall"
+          $p = Start-Process $env:SETUP_EXE -Wait -PassThru -ArgumentList @(
+            "/silent", "`"/dir=$realDir`"")
+          if ($p.ExitCode -ne 0) { throw "真实场景用例安装失败，退出码 $($p.ExitCode)" }
+          $lock = [System.IO.File]::Open(
+            (Join-Path $realDir "hello.txt"),
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::None)
+          try {
+            # 不能用 Start-Process -Wait：它会连子进程（清理助手）一起等，
+            # 锁就一直不释放、助手重试全程被锁死。手动等卸载进程退出，
+            # 然后释放锁，模拟杀软/Explorer 几秒后放开句柄。
+            $p = Start-Process (Join-Path $realDir "uninstall.exe") -PassThru `
+              -WorkingDirectory $realDir -ArgumentList @("/silent")
+            if (-not $p.WaitForExit(60000)) { throw "目录内卸载进程 60 秒未退出" }
+            Write-Host "目录内卸载退出码: $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw "目录内卸载应成功（清理助手接管），退出码 $($p.ExitCode)" }
+            Start-Sleep -Seconds 3
+          } finally {
+            $lock.Close(); $lock.Dispose()
+          }
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Test-Path $realDir) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $realDir) {
+            Get-ChildItem -Recurse $realDir -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "残留: $($_.FullName)" }
+            $cleanupLog = Join-Path $env:TEMP "DropKit\cleanup.log"
+            if (Test-Path $cleanupLog) { Get-Content $cleanupLog | Write-Host }
+            throw "真实场景卸载后安装文件夹本身仍存在: $realDir"
+          }
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp"
+          )) {
+            if (Test-Path $key) { throw "真实场景卸载后注册表键残留: $key" }
+          }
+          $cleanupLog = Join-Path $env:TEMP "DropKit\cleanup.log"
+          if (Test-Path $cleanupLog) {
+            Write-Host "cleanup.log:"; Get-Content $cleanupLog | Write-Host
+          }
+          Write-Host "真实场景卸载零残留 OK: 文件夹与 HKLM 项全清"
+
+      # ---- Phase 2：WinUI 3 前端 + 原生回退双前端 ----
+      - name: 安装 .NET 10 SDK（构建 WinUI 前端）
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 构建 WinUI 前端并报告体积
+        run: |
+          dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-contained false -o ui\publish
+          if ($LASTEXITCODE -ne 0) { throw "WinUI 前端发布失败，退出码 $LASTEXITCODE" }
+          if (-not (Test-Path "ui\publish\DropKit.UI.exe")) { throw "前端产物缺失: ui\publish\DropKit.UI.exe" }
+          if (-not (Test-Path "ui\publish\resources.pri")) { throw "前端产物缺失: ui\publish\resources.pri（XAML 资源索引）" }
+          $files = Get-ChildItem -Recurse ui\publish
+          $total = ($files | Measure-Object Length -Sum).Sum
+          Write-Host "前端发布目录: $($files.Count) 个文件，共 $total bytes"
+          $files | Sort-Object Length -Descending | Select-Object -First 10 |
+            ForEach-Object { Write-Host "  $($_.Name)  $($_.Length) bytes" }
+          Write-Host "发布目录文件清单:"
+          $files | ForEach-Object { Write-Host "  $($_.FullName.Substring((Resolve-Path ui\publish).Path.Length + 1))" }
+          "前端发布目录体积: $total bytes（$($files.Count) 个文件）" >> $env:GITHUB_STEP_SUMMARY
+          "stub 体积: $((Get-Item target\release\dropkit-stub.exe).Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: 确保 Windows App Runtime 2.7 已装（WinUI 前端依赖）
+        run: |
+          $pkg = Get-AppxPackage -Name "Microsoft.WindowsAppRuntime.2" -ErrorAction SilentlyContinue
+          if ($pkg) {
+            $pkg | ForEach-Object { Write-Host "已装 Windows App Runtime: $($_.PackageFullName)" }
+          } else {
+            $installer = Join-Path $env:RUNNER_TEMP "WindowsAppRuntimeInstall-x64.exe"
+            Invoke-WebRequest "https://aka.ms/windowsappsdk/2.7/latest/windowsappruntimeinstall-x64.exe" -OutFile $installer
+            $p = Start-Process $installer -ArgumentList "--quiet" -Wait -PassThru
+            Write-Host "WindowsAppRuntimeInstall 退出码: $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw "Windows App Runtime 安装失败，退出码 $($p.ExitCode)" }
+            # 框架包可能按机器登记、当前用户查不到；列出来留档，
+            # 真正能不能用由后面 GUI 步骤验证（起不来会回退原生界面，
+            # 那样 WinUI 步骤的 AutomationId 就找不到、会红，不会假绿）。
+            $pkg = Get-AppxPackage -Name "Microsoft.WindowsAppRuntime*" -ErrorAction SilentlyContinue
+            if ($pkg) {
+              $pkg | ForEach-Object { Write-Host "已装 Windows App Runtime: $($_.PackageFullName)" }
+            } else {
+              Write-Host "Get-AppxPackage 查不到框架包（可能按机器登记），继续由 GUI 步骤实证"
+              Get-AppxPackage -AllUsers -Name "Microsoft.WindowsAppRuntime*" -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host "AllUsers: $($_.PackageFullName)" }
+            }
+          }
+
+      - name: 前端直跑冒烟（预览模式，隔离 XAML 与打包问题）
+        run: |
+          $p = Start-Process "ui\publish\DropKit.UI.exe" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) {
+            $uiErr = Join-Path $env:TEMP "dropkit-ui-error.log"
+            if (Test-Path $uiErr) { Get-Content $uiErr | Write-Host }
+            throw "前端直跑 8 秒内退出，退出码 $($p.ExitCode)"
+          }
+          Write-Host "前端直跑存活，PID $($p.Id)"
+          Stop-Process -Id $p.Id -Force
+
+      - name: 打包带界面的示例安装包
+        run: |
+          .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out $env:GUI_SETUP_EXE
+          if ($LASTEXITCODE -ne 0) { throw "带界面打包失败，退出码 $LASTEXITCODE" }
+          Write-Host "带界面安装包大小: $((Get-Item $env:GUI_SETUP_EXE).Length) bytes"
+          .\target\release\dropkit.exe inspect $env:GUI_SETUP_EXE
+          "带界面安装包体积: $((Get-Item $env:GUI_SETUP_EXE).Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: 上传示例安装包（供真人下载亲手测试）
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-hello-setup
+          path: ${{ runner.temp }}\HelloSetup.exe
+          if-no-files-found: error
+
+      - name: GUI 安装（WinUI 前端走完向导）
+        run: |
+          .\.github\scripts\gui-test.ps1 -SetupExe $env:GUI_SETUP_EXE -InstallDir $env:GUI_INSTALL_DIR -Mode winui -ScreenshotDir $env:SCREENSHOT_DIR
+
+      - name: 校验 GUI 安装结果并 GUI 卸载（WinUI，开着文件夹卸）
+        run: |
+          foreach ($path in @(
+            (Join-Path $env:GUI_INSTALL_DIR "hello.txt"),
+            (Join-Path $env:GUI_INSTALL_DIR "uninstall.exe"),
+            (Join-Path $env:PUBLIC "Desktop\Hello App.lnk")
+          )) {
+            if (-not (Test-Path $path)) { throw "GUI 安装后缺失: $path" }
+          }
+          # 开着安装文件夹卸载：界面进程已重定位到 %TEMP%，清理助手
+          # 必须仍能把整个文件夹删干净（零残留断言在下面）。
+          $shell = New-Object -ComObject Shell.Application
+          $shell.Open($env:GUI_INSTALL_DIR)
+          Start-Sleep -Seconds 2
+          .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $env:GUI_INSTALL_DIR "uninstall.exe") -InstallDir $env:GUI_INSTALL_DIR -Mode uninstall-winui -ScreenshotDir $env:SCREENSHOT_DIR
+          foreach ($win in @($shell.Windows())) {
+            try { if ($win.LocationURL -match "HelloAppGui") { $win.Quit() } } catch {}
+          }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $env:GUI_INSTALL_DIR) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $env:GUI_INSTALL_DIR) {
+            throw "GUI 卸载后安装文件夹本身仍存在: $env:GUI_INSTALL_DIR"
+          }
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp"
+          )) {
+            if (Test-Path $key) { throw "GUI 卸载后注册表键残留: $key" }
+          }
+          if (Test-Path (Join-Path $env:PUBLIC "Desktop\Hello App.lnk")) {
+            throw "GUI 卸载后桌面快捷方式残留"
+          }
+          Write-Host "WinUI GUI 安装+卸载 OK: 文件夹与注册表全清"
+
+      - name: GUI 安装（强制原生回退向导）
+        run: |
+          .\.github\scripts\gui-test.ps1 -SetupExe $env:GUI_SETUP_EXE -InstallDir $env:FALLBACK_INSTALL_DIR -Mode fallback -ScreenshotDir $env:SCREENSHOT_DIR
+
+      - name: 校验回退安装结果并 GUI 卸载（原生回退）
+        run: |
+          if (-not (Test-Path (Join-Path $env:FALLBACK_INSTALL_DIR "hello.txt"))) {
+            throw "回退安装后缺失 hello.txt"
+          }
+          .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $env:FALLBACK_INSTALL_DIR "uninstall.exe") -InstallDir $env:FALLBACK_INSTALL_DIR -Mode uninstall-fallback -ScreenshotDir $env:SCREENSHOT_DIR
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $env:FALLBACK_INSTALL_DIR) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $env:FALLBACK_INSTALL_DIR) {
+            throw "回退卸载后安装文件夹本身仍存在: $env:FALLBACK_INSTALL_DIR"
+          }
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKLM:\SOFTWARE\Classes\HelloApp.Document",
+            "HKLM:\SOFTWARE\Classes\helloapp"
+          )) {
+            if (Test-Path $key) { throw "回退卸载后注册表键残留: $key" }
+          }
+          Write-Host "原生回退 GUI 安装+卸载 OK: 文件夹与注册表全清"
+
+      - name: GUI 卸载保留用户文件（勾选保留选项）
+        run: |
+          $p = Start-Process $env:GUI_SETUP_EXE -Wait -PassThru -ArgumentList @(
+            "/silent", "`"/dir=$env:GUI_INSTALL_DIR`"")
+          if ($p.ExitCode -ne 0) { throw "保留用户文件用例重装失败，退出码 $($p.ExitCode)" }
+          Set-Content (Join-Path $env:GUI_INSTALL_DIR "user-data.txt") "mine"
+          .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $env:GUI_INSTALL_DIR "uninstall.exe") -InstallDir $env:GUI_INSTALL_DIR -Mode uninstall-winui -ScreenshotDir $env:SCREENSHOT_DIR -ShotPrefix "keep-" -KeepUserData
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path (Join-Path $env:GUI_INSTALL_DIR "uninstall.exe")) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (-not (Test-Path (Join-Path $env:GUI_INSTALL_DIR "user-data.txt"))) {
+            throw "勾选保留后用户文件被删"
+          }
+          foreach ($path in @("hello.txt", "uninstall.exe", ".dropkit")) {
+            if (Test-Path (Join-Path $env:GUI_INSTALL_DIR $path)) {
+              throw "保留用户文件卸载后残留: $path"
+            }
+          }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app") {
+            throw "保留用户文件卸载后注册表残留"
+          }
+          Remove-Item -Recurse -Force $env:GUI_INSTALL_DIR
+          Write-Host "保留用户文件卸载 OK: 用户文件保留，程序与注册表全清"
+
+      - name: CLI 输出保留（windows 子系统 + AttachConsole）
+        run: |
+          # stub 是 windows 子系统（GUI 不弹终端），但 /help 与静默
+          # 安装的控制台输出、退出码必须与以前一致。
+          $PSNativeCommandUseErrorActionPreference = $false
+          $help = & $env:GUI_SETUP_EXE /help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "/help 退出码应为 0，实际 $LASTEXITCODE" }
+          if ($help -notmatch "Usage:") { throw "/help 无输出: $help" }
+          Write-Host "/help 输出 OK"
+          $bad = & $env:GUI_SETUP_EXE /no-such-option 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 2) { throw "未知参数退出码应为 2，实际 $LASTEXITCODE" }
+          Write-Host "未知参数退出码 OK: $bad"
+          exit 0
+
+      - name: GUI 安装（深色模式截图验证）
+        run: |
+          $personalize = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          Set-ItemProperty $personalize AppsUseLightTheme 0
+          Set-ItemProperty $personalize SystemUsesLightTheme 0
+          try {
+            .\.github\scripts\gui-test.ps1 -SetupExe $env:GUI_SETUP_EXE -InstallDir "$env:RUNNER_TEMP\HelloAppDark" -Mode winui -ScreenshotDir $env:SCREENSHOT_DIR -ShotPrefix "dark-"
+            $p = Start-Process (Join-Path "$env:RUNNER_TEMP\HelloAppDark" "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+            if ($p.ExitCode -ne 0) { throw "深色模式安装后卸载失败，退出码 $($p.ExitCode)" }
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path "$env:RUNNER_TEMP\HelloAppDark") -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 2
+            }
+            if (Test-Path "$env:RUNNER_TEMP\HelloAppDark") {
+              throw "深色模式卸载后安装文件夹仍存在"
+            }
+            Write-Host "深色模式 GUI 安装+卸载 OK"
+          } finally {
+            Set-ItemProperty $personalize AppsUseLightTheme 1
+            Set-ItemProperty $personalize SystemUsesLightTheme 1
+          }
+
+      - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
+        if: always()
+        run: |
+          Get-ChildItem $env:SCREENSHOT_DIR -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "== $($_.FullName)"; Get-Content $_.FullName | Write-Host }
+          Get-ChildItem $env:TEMP -Filter "*DropKit*" -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "temp: $($_.FullName)" }
+          $uiErr = Join-Path $env:TEMP "dropkit-ui-error.log"
+          if (Test-Path $uiErr) { Write-Host "== dropkit-ui-error.log"; Get-Content $uiErr | Write-Host }
+          Get-ChildItem (Join-Path $env:TEMP "DropKit") -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 20 | ForEach-Object { Write-Host "extracted: $($_.FullName)" }
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"
+          if (Test-Path $key) {
+            Get-ChildItem $key | Where-Object { $_.PSChildName -like "*WindowsAppRuntime*" } |
+              ForEach-Object { Write-Host "registry: $($_.PSChildName)" }
+          } else { Write-Host "registry key missing: $key" }
+
+      - name: 上传 GUI 截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-gui-screenshots
+          path: ${{ runner.temp }}\dropkit-screenshots
+          if-no-files-found: ignore
+
+      - name: 失败时上传安装日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-install-logs
+          path: ${{ runner.temp }}\*.log
+          if-no-files-found: ignore

@@ -1,0 +1,299 @@
+# DropKit GUI 端到端自动化：启动带界面的 HelloSetup.exe，用 UI Automation
+# 按 AutomationId（WinUI）或控件 ID（原生回退）走完向导，每步截图留档。
+# 失败时抛错，workflow 会把截图目录作为 artifact 上传。
+param(
+  [Parameter(Mandatory = $true)][string]$SetupExe,
+  [Parameter(Mandatory = $true)][string]$InstallDir,
+  [Parameter(Mandatory = $true)][ValidateSet("winui", "fallback", "uninstall-winui", "uninstall-fallback")][string]$Mode,
+  [Parameter(Mandatory = $true)][string]$ScreenshotDir,
+  [string]$ShotPrefix = "",
+  [switch]$KeepUserData
+)
+
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force $ScreenshotDir | Out-Null
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class DropKitMouse {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  public static void Click(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(150);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(80);
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+  }
+}
+"@
+
+$script:shotIndex = 0
+$script:installerProc = $null
+function Save-Screenshot([string]$Name) {
+  $script:shotIndex++
+  # 优先只截安装器窗口本身（文档截图干净、能看清版式），
+  # 拿不到窗口矩形时退回全屏。
+  $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $crop = $null
+  # WinUI 窗口在子进程里，协调进程的 MainWindowHandle 指不到它；
+  # 先用 UIA 按窗口标题找顶层窗口矩形。
+  try {
+    $winCond = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::Window)
+    $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [System.Windows.Automation.TreeScope]::Children, $winCond)
+    foreach ($win in $wins) {
+      $winName = $win.Current.Name
+      if ($winName -match "Hello App|Setup|Uninstall|安装|卸载") {
+        $r = $win.Current.BoundingRectangle
+        if ($r.Width -gt 200 -and $r.Height -gt 200) {
+          $crop = New-Object System.Drawing.Rectangle(
+            [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height)
+          break
+        }
+      }
+    }
+  } catch { $crop = $null }
+  if (-not $crop -and $script:installerProc) {
+    try {
+      $script:installerProc.Refresh()
+      $handle = $script:installerProc.MainWindowHandle
+      if ($handle -ne [IntPtr]::Zero) {
+        [void][DropKitMouse]::SetForegroundWindow($handle)
+        Start-Sleep -Milliseconds 250
+        $rect = New-Object DropKitMouse+RECT
+        if ([DropKitMouse]::GetWindowRect($handle, [ref]$rect)) {
+          $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top
+          if ($w -gt 200 -and $h -gt 200) {
+            $crop = New-Object System.Drawing.Rectangle($rect.Left, $rect.Top, $w, $h)
+          }
+        }
+      }
+    } catch { $crop = $null }
+  }
+  $region = if ($crop) { $crop } else { $bounds }
+  if ($crop) {
+    # 窗口矩形含 DWM 阴影，内缩一圈裁掉黑边/桌面边缘，只留窗口本身
+    $inset = 8
+    $region = New-Object System.Drawing.Rectangle(
+      ($region.X + $inset), ($region.Y + $inset),
+      ($region.Width - 2 * $inset), ($region.Height - 2 * $inset))
+  }
+  $raw = New-Object System.Drawing.Bitmap($region.Width, $region.Height)
+  $gfx = [System.Drawing.Graphics]::FromImage($raw)
+  try {
+    $gfx.CopyFromScreen($region.Location, [System.Drawing.Point]::Empty, $region.Size)
+  } finally { $gfx.Dispose() }
+  # 所有截图统一输出 840x600（WinUI 窗口原生尺寸），高质量缩放，
+  # README/docs 里多张图并排时大小一致、不糊。
+  $bmp = New-Object System.Drawing.Bitmap(840, 600)
+  $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+  try {
+    $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gfx.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $gfx.DrawImage($raw, 0, 0, 840, 600)
+    $path = Join-Path $ScreenshotDir ("{0}{1:D2}-{2}-{3}.png" -f $ShotPrefix, $script:shotIndex, $Mode, $Name)
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    Write-Host "截图: $path (840x600)"
+  } finally {
+    $gfx.Dispose(); $bmp.Dispose(); $raw.Dispose()
+  }
+}
+
+function Find-ByAutomationId([string]$Id, [int]$TimeoutSec = 60) {
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  $cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
+  while ((Get-Date) -lt $deadline) {
+    $el = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+      [System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($el -and -not $el.Current.IsOffscreen) { return $el }
+    Start-Sleep -Milliseconds 500
+  }
+  Save-Screenshot "not-found-$Id"
+  throw "找不到控件 AutomationId=$Id（模式 $Mode），已截图"
+}
+
+function Invoke-Element($El) {
+  $pattern = $null
+  if ($El.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+    $pattern.Invoke()
+    return
+  }
+  $rect = $El.Current.BoundingRectangle
+  [DropKitMouse]::Click([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+}
+
+function Wait-Enabled([string]$Id, [int]$TimeoutSec = 60) {
+  # 进度页最短展示期间完成按钮存在但禁用（回退向导）或未出现
+  # （WinUI）；等它真正可用再点，避免 Invoke 抛错。
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    $el = Find-ByAutomationId $Id 5
+    if ($el.Current.IsEnabled) { return $el }
+    Start-Sleep -Milliseconds 500
+  }
+  throw "控件 AutomationId=$Id 在 $TimeoutSec 秒内未启用（模式 $Mode）"
+}
+
+function Get-ConsoleWindowIds {
+  # 顶层控制台窗口（ConsoleWindowClass）的句柄集合。GUI 全程不许
+  # 新增：stub 是 windows 子系统，协调/worker/前端/清理助手都不
+  # 应闪现或常驻黑色终端。
+  $ids = @()
+  $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+    [System.Windows.Automation.TreeScope]::Children,
+    [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($win in $wins) {
+    if ($win.Current.ClassName -eq "ConsoleWindowClass") {
+      $ids += $win.Current.NativeWindowHandle
+    }
+  }
+  return $ids
+}
+
+function Assert-NoNewConsole($Before, [string]$When) {
+  $now = Get-ConsoleWindowIds
+  $new = @($now | Where-Object { $Before -notcontains $_ })
+  if ($new.Count -gt 0) {
+    Save-Screenshot "console-window-$When"
+    throw "GUI $When 出现了新的控制台窗口（句柄 $($new -join ',')），模式 $Mode"
+  }
+  Write-Host "无控制台窗口断言 OK（$When，模式 $Mode）"
+}
+
+function Click-Id([string]$Id, [string]$Shot, [int]$TimeoutSec = 60) {
+  $el = Find-ByAutomationId $Id $TimeoutSec
+  Save-Screenshot $Shot
+  Invoke-Element $el
+  Start-Sleep -Milliseconds 800
+}
+
+function Set-TextBox([string]$Id, [string]$Value) {
+  $el = Find-ByAutomationId $Id
+  $pattern = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+    $pattern.SetValue($Value)
+  } else {
+    $el.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait("^a")
+    [System.Windows.Forms.SendKeys]::SendWait($Value)
+  }
+  Start-Sleep -Milliseconds 400
+}
+
+# 启动安装包/卸载器。fallback 模式靠环境变量强制（仅测试用，见 docs/前端协议.md）。
+if ($Mode -like "*fallback") { $env:DROPKIT_FORCE_FALLBACK = "1" }
+$consoleBefore = Get-ConsoleWindowIds
+$logPath = Join-Path $ScreenshotDir "gui-$Mode.log"
+$proc = Start-Process -FilePath $SetupExe -PassThru -ArgumentList @("/log=$logPath")
+$script:installerProc = $proc
+Write-Host "已启动 $SetupExe（PID $($proc.Id)，模式 $Mode）"
+
+try {
+  if ($Mode -eq "uninstall-winui") {
+    Start-Sleep -Milliseconds 1500
+    Assert-NoNewConsole $consoleBefore "uninstall-confirm"
+    if ($KeepUserData) {
+      $keep = Find-ByAutomationId "KeepDataCheckBox"
+      $toggle = $null
+      if ($keep.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+        if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+      } else { Invoke-Element $keep }
+      Start-Sleep -Milliseconds 400
+    }
+    Click-Id "UninstallButton" "uninstall-confirm" 90   # 确认 -> 进度
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "uninstall-progress"
+    Assert-NoNewConsole $consoleBefore "uninstall-progress"
+    Start-Sleep -Milliseconds 1000
+    Save-Screenshot "uninstall-progress-2"
+    Wait-Enabled "FinishButton" 60 | Out-Null
+    Click-Id "FinishButton" "uninstall-done" 60         # 完成
+  } elseif ($Mode -eq "uninstall-fallback") {
+    Start-Sleep -Milliseconds 1500
+    Assert-NoNewConsole $consoleBefore "uninstall-confirm"
+    if ($KeepUserData) {
+      Invoke-Element (Find-ByAutomationId "1076")
+      Start-Sleep -Milliseconds 400
+    }
+    Click-Id "1002" "uninstall-confirm" 90              # 确认 -> 进度
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "uninstall-progress"
+    Assert-NoNewConsole $consoleBefore "uninstall-progress"
+    Start-Sleep -Milliseconds 1000
+    Save-Screenshot "uninstall-progress-2"
+    Wait-Enabled "1002" 60 | Out-Null
+    Click-Id "1002" "uninstall-done" 60                 # 完成
+  } elseif ($Mode -eq "winui") {
+    Start-Sleep -Milliseconds 1000
+    Assert-NoNewConsole $consoleBefore "welcome"
+    Click-Id "NextButton" "welcome" 90          # 欢迎 -> 许可
+    $agree = Find-ByAutomationId "AgreeCheckBox"
+    Save-Screenshot "license"
+    $toggle = $null
+    if ($agree.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+      if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+    } else { Invoke-Element $agree }
+    Start-Sleep -Milliseconds 500
+    Click-Id "NextButton" "license-agreed"      # 许可 -> 组件
+    Click-Id "NextButton" "components"          # 组件 -> 目录
+    Set-TextBox "DirTextBox" $InstallDir
+    Save-Screenshot "dir"
+    Invoke-Element (Find-ByAutomationId "InstallButton")   # 开始安装
+    # 进度页截图：示例包 min_progress_ms=4000，进度平滑走约 4 秒；
+    # 1.5 秒时约 37%、再过 1 秒约 62%，两帧都应是中间百分比
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "progress"
+    Start-Sleep -Milliseconds 1000
+    Save-Screenshot "progress-2"
+    Wait-Enabled "FinishButton" 60 | Out-Null
+    Click-Id "FinishButton" "done" 60           # 完成
+  } else {
+    # 原生回退向导控件 ID：Next/Install/Finish=1002，目录框=1005
+    Start-Sleep -Milliseconds 1000
+    Assert-NoNewConsole $consoleBefore "welcome"
+    Click-Id "1002" "welcome" 90                # 欢迎 -> 许可
+    Click-Id "1002" "license"                   # 许可 -> 组件
+    Click-Id "1002" "components"                # 组件 -> 目录
+    Set-TextBox "1005" $InstallDir
+    Save-Screenshot "dir"
+    Invoke-Element (Find-ByAutomationId "1002")            # 开始安装
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "progress"
+    Start-Sleep -Milliseconds 1000
+    Save-Screenshot "progress-2"
+    Wait-Enabled "1002" 60 | Out-Null
+    Click-Id "1002" "done" 60                   # 完成
+  }
+} catch {
+  Save-Screenshot "failure"
+  throw
+}
+
+if (-not $proc.WaitForExit(60000)) {
+  Save-Screenshot "exit-timeout"
+  throw "安装包进程 60 秒内未退出"
+}
+Write-Host "安装包退出码: $($proc.ExitCode)"
+if ($proc.ExitCode -ne 0) { throw "GUI 安装退出码应为 0，实际 $($proc.ExitCode)" }
+
+$hello = Join-Path $InstallDir "hello.txt"
+if ($Mode -like "uninstall-*") {
+  if (Test-Path $hello) { throw "GUI 卸载后文件残留: $hello" }
+  Write-Host "GUI 卸载验证 OK: $hello 已删除"
+} else {
+  if (-not (Test-Path $hello)) { throw "GUI 安装后缺失文件: $hello" }
+  Write-Host "GUI 安装验证 OK: $hello 存在"
+}

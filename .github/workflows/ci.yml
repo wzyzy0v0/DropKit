@@ -1,0 +1,46 @@
+# DropKit 常规 CI：ubuntu 上跑测试、格式、clippy，并报告 stub 体积。
+# 真正的打包/安装/卸载端到端验证在 windows-test.yml，这里只做跨平台能做的部分。
+# 注意：stub 在 Linux 上构建出的体积只作参考，和 Windows 版 dropkit-stub.exe
+# 不会完全一致；体积趋势看这里，准确数字以 windows-test 的构建输出为准。
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable（含 rustfmt、clippy）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: 构建 release 并报告 stub 体积
+        run: |
+          cargo build --release --workspace
+          echo "构建产物体积："
+          ls -lh target/release/dropkit target/release/dropkit-stub
+          {
+            echo "### 构建产物体积（Linux 参考值）"
+            echo ""
+            echo "| 产物 | 字节 |"
+            echo "| --- | --- |"
+            echo "| dropkit | $(stat -c%s target/release/dropkit) |"
+            echo "| dropkit-stub | $(stat -c%s target/release/dropkit-stub) |"
+          } >> "$GITHUB_STEP_SUMMARY"
