@@ -34,6 +34,10 @@ pub struct InstallerArgs {
     /// Internal: GUI uninstall coordinator already relaunched itself
     /// from %TEMP% so no process sits inside the install directory.
     pub gui_relocated: bool,
+    /// Internal: SID of the user who launched the installer before
+    /// elevation, so uninstall can clean that user's HKCU hive even
+    /// when UAC switched to a different admin account.
+    pub user_sid: Option<String>,
     pub help: bool,
 }
 
@@ -103,6 +107,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
             "cleanup-dir" => out.cleanup_dir = Some(PathBuf::from(need_value(&key, &value)?)),
             "cleanup-keep" => out.cleanup_keep = true,
             "gui-relocated" => out.gui_relocated = true,
+            "user-sid" => out.user_sid = Some(need_value(&key, &value)?),
             "wait-pid" => {
                 let v = need_value(&key, &value)?;
                 out.wait_pid = Some(v.parse().map_err(|_| {

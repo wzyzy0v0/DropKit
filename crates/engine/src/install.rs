@@ -706,6 +706,19 @@ fn uninstall_inner(
     if let Err(e) = platform.unregister_uninstall(&state.app_id) {
         failures.push(format!("uninstall registration: {e}"));
     }
+    // Explorer's per-user traces (HKCU FileExts/OpenWith, MuiCache,
+    // AppCompat store, FeatureUsage, per-user Run/Uninstall) are not
+    // written by DropKit but point at the install dir; remove them
+    // too or uninstall scanners report registry leftovers.
+    if let Err(e) = platform.cleanup_user_registry(&crate::platform::UserRegistryCleanup {
+        app_id: state.app_id.clone(),
+        install_dir: install_dir.to_path_buf(),
+        registry_keys: state.registry_keys.clone(),
+        autostart_name: state.autostart_name.clone(),
+        files: state.files.clone(),
+    }) {
+        failures.push(format!("user registry cleanup: {e}"));
+    }
     emit(15, "registry", "removing registry entries".into());
 
     // Remove files deepest-first, then prune now-empty directories.

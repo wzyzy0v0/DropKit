@@ -8,6 +8,21 @@ use std::path::{Path, PathBuf};
 use crate::config::ShortcutLocation;
 use crate::error::Result;
 
+/// Per-user registry traces to remove on uninstall. DropKit writes
+/// only HKLM entries itself, but Explorer creates HKCU traces for
+/// file associations, shortcuts and launched executables
+/// (FileExts/OpenWith, MuiCache, AppCompat store, FeatureUsage);
+/// leaving them behind is what uninstall scanners report.
+pub struct UserRegistryCleanup {
+    pub app_id: String,
+    pub install_dir: PathBuf,
+    /// HKLM registry keys recorded at install time.
+    pub registry_keys: Vec<String>,
+    pub autostart_name: Option<String>,
+    /// Installed files, relative to the install dir.
+    pub files: Vec<String>,
+}
+
 pub struct UninstallInfo {
     pub app_id: String,
     pub display_name: String,
@@ -62,6 +77,17 @@ pub trait Platform: Send + Sync {
     fn delete_autostart(&self, name: &str) -> Result<()>;
 
     /// Register in the system uninstall list; returns the registry key used.
+    /// Remove per-user (HKCU) registry traces of this app. Windows
+    /// implementation also cleans the original user's hive under
+    /// HKEY_USERS when elevation switched accounts (the SID is
+    /// passed through the relaunch arguments). Default: no-op.
+    fn cleanup_user_registry(&self, _cleanup: &UserRegistryCleanup) -> Result<()> {
+        Ok(())
+    }
+    /// Current user's SID string, for passing across elevation.
+    fn current_user_sid(&self) -> Option<String> {
+        None
+    }
     fn register_uninstall(&self, info: &UninstallInfo) -> Result<String>;
     fn unregister_uninstall(&self, app_id: &str) -> Result<()>;
     /// Delete a file after this process exits (running uninstall.exe

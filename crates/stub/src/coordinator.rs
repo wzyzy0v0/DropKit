@@ -466,12 +466,15 @@ fn run_worker_command(
         }
     };
 
-    let worker_args = vec![
+    let mut worker_args = vec![
         "/worker".to_string(),
         format!("/pipe={worker_pipe}"),
         format!("/token={token}"),
         "/elevated".to_string(),
     ];
+    if let Some(sid) = platform.current_user_sid() {
+        worker_args.push(format!("/user-sid={sid}"));
+    }
 
     // Elevation blocks until the worker exits (UAC prompt included), so
     // it runs on a scoped thread while this thread serves the pipe.

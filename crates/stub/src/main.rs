@@ -116,6 +116,9 @@ fn main() -> ProcExit {
             }
         }
     }
+    if let Some(sid) = &args.user_sid {
+        std::env::set_var("DROPKIT_USER_SID", sid);
+    }
     if args.help {
         attach_parent_console();
         print!("{HELP}");

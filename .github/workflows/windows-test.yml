@@ -311,6 +311,17 @@ jobs:
           )) {
             if (-not (Test-Path $key)) { throw "安装后注册表键应存在但缺失: $key" }
           }
+          # 种下 Explorer 风格的 HKCU 痕迹，卸载后必须一并清掉
+          $fe = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.hello"
+          New-Item -Force "$fe\OpenWithProgids" | Out-Null
+          New-ItemProperty -Force "$fe\OpenWithProgids" -Name "HelloApp.Document" -Value "" | Out-Null
+          New-Item -Force "$fe\UserChoice" | Out-Null
+          New-ItemProperty -Force "$fe\UserChoice" -Name "ProgId" -Value "HelloApp.Document" | Out-Null
+          $mui = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
+          New-Item -Force $mui | Out-Null
+          New-ItemProperty -Force $mui -Name "$autoDir\uninstall.exe" -Value "Hello App" | Out-Null
+          New-ItemProperty -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Hello App" -Value "`"$autoDir\hello.txt`"" | Out-Null
+          New-Item -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app" | Out-Null
           $p = Start-Process (Join-Path $autoDir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
           if ($p.ExitCode -ne 0) { throw "autostart 版卸载失败，退出码 $($p.ExitCode)" }
           $deadline = (Get-Date).AddSeconds(60)
@@ -336,6 +347,24 @@ jobs:
           )) {
             if (Test-Path $path) { throw "卸载后快捷方式残留: $path" }
           }
+          # HKCU 痕迹全清：FileExts、MuiCache、Run、per-user 卸载登记
+          foreach ($key in @(
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.hello",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKCU:\Software\Classes\.hello",
+            "HKCU:\Software\Classes\HelloApp.Document"
+          )) {
+            if (Test-Path $key) { throw "卸载后 HKCU 注册表残留: $key" }
+          }
+          $muiProps = Get-ItemProperty "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache" -ErrorAction SilentlyContinue
+          if ($muiProps -and $muiProps.PSObject.Properties["$autoDir\uninstall.exe"]) {
+            throw "卸载后 MuiCache 痕迹残留"
+          }
+          $hkcuRun = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue
+          if ($hkcuRun -and $hkcuRun.PSObject.Properties["Hello App"]) {
+            throw "卸载后 HKCU Run 自启残留"
+          }
+          Write-Host "HKCU 注册表痕迹全清 OK"
           Write-Host "autostart 版卸载零残留 OK: Run 值、关联键、卸载登记、快捷方式、安装文件夹全清"
 
       - name: 真实场景卸载（目录内运行 + cwd 在安装目录 + 文件被锁）

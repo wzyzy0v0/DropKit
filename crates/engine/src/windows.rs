@@ -17,9 +17,9 @@ use windows::Win32::System::LibraryLoader::{
     SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    HKEY_USERS, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::config::ShortcutLocation;
 use crate::error::{Error, Result};
-use crate::platform::{Platform, UninstallInfo};
+use crate::platform::{Platform, UninstallInfo, UserRegistryCleanup};
 
 pub struct WindowsPlatform;
 
@@ -105,6 +105,9 @@ impl Platform for WindowsPlatform {
     fn elevate_and_rerun(&self) -> Result<i32> {
         let mut params: Vec<String> = std::env::args().skip(1).collect();
         params.push("/elevated".to_string());
+        if let Some(sid) = self.current_user_sid() {
+            params.push(format!("/user-sid={sid}"));
+        }
         self.elevate_with_args(&params)
     }
 
@@ -499,9 +502,347 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn current_user_sid(&self) -> Option<String> {
+        current_user_sid()
+    }
+
+    fn cleanup_user_registry(&self, cleanup: &UserRegistryCleanup) -> Result<()> {
+        cleanup_user_registry(cleanup);
+        Ok(())
+    }
+
     fn unregister_uninstall(&self, app_id: &str) -> Result<()> {
         self.delete_registry_key(&format!(
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}"
         ))
+    }
+}
+
+// ---- Per-user registry trace cleanup (uninstall) ----
+//
+// DropKit writes only HKLM entries, but Explorer/Windows create HKCU
+// traces pointing at the install dir: FileExts OpenWith/UserChoice
+// for associations, MuiCache and AppCompat store entries for launched
+// executables, FeatureUsage counters, StartupApproved for autostart.
+// Uninstall scanners report these as leftovers, so uninstall removes
+// the ones that reference this app. When UAC elevation switched to a
+// different admin account, HKCU is the admin's hive; the original
+// user's SID travels through the relaunch arguments
+// (DROPKIT_USER_SID) and that hive is cleaned via HKEY_USERS too.
+
+fn open_reg(root: HKEY, subkey: &str) -> Option<HKEY> {
+    let sub_w = wide(subkey);
+    let mut handle = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut handle,
+        )
+    };
+    if status.0 == 0 {
+        Some(handle)
+    } else {
+        None
+    }
+}
+
+fn reg_string_value(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let handle = open_reg(root, subkey)?;
+    let name_w = wide(name);
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if status.0 != 0 {
+        return None;
+    }
+    let units = (len as usize / 2).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..units]);
+    Some(text.trim_end_matches('\0').to_string())
+}
+
+fn reg_value_names(root: HKEY, subkey: &str) -> Vec<String> {
+    let Some(handle) = open_reg(root, subkey) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumValueW(
+                handle,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status.0 != 0 {
+            break;
+        }
+        names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        index += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    names
+}
+
+fn reg_delete_value(root: HKEY, subkey: &str, name: &str) {
+    if let Some(handle) = open_reg(root, subkey) {
+        let name_w = wide(name);
+        unsafe {
+            let _ = RegDeleteValueW(handle, PCWSTR(name_w.as_ptr()));
+            let _ = RegCloseKey(handle);
+        }
+    }
+}
+
+fn reg_delete_tree(root: HKEY, subkey: &str) {
+    let sub_w = wide(subkey);
+    unsafe {
+        let _ = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
+    }
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty() && haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn cleanup_user_hive(root: HKEY, prefix: &str, cleanup: &UserRegistryCleanup) {
+    // prefix is "" for HKCU or "<SID>\" for HKEY_USERS.
+    let key = |rel: &str| format!("{prefix}{rel}");
+    let install_dir = cleanup.install_dir.to_string_lossy().to_string();
+
+    // Per-user uninstall entry (DropKit registers HKLM only, but
+    // other tools / earlier versions may have left one here).
+    reg_delete_tree(
+        root,
+        &key(&format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
+            cleanup.app_id
+        )),
+    );
+
+    // Autostart: per-user Run + StartupApproved, only when the
+    // command points into this install dir.
+    if let Some(name) = &cleanup.autostart_name {
+        let run_key = key(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        if let Some(cmd) = reg_string_value(root, &run_key, name) {
+            if contains_ci(&cmd, &install_dir) {
+                reg_delete_value(root, &run_key, name);
+            }
+        }
+        reg_delete_value(
+            root,
+            &key(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            name,
+        );
+    }
+
+    // File associations / protocols recorded at install time:
+    // Software\Classes\<ext|prog_id|scheme> under HKLM. Mirror them
+    // in HKCU only when they reference this install.
+    let mut extensions: Vec<String> = Vec::new();
+    let mut prog_ids: Vec<String> = Vec::new();
+    for recorded in &cleanup.registry_keys {
+        let Some(rest) = recorded.strip_prefix(r"Software\Classes\") else {
+            continue;
+        };
+        if rest.contains('\\') {
+            continue;
+        }
+        if rest.starts_with('.') {
+            extensions.push(rest.to_string());
+        } else {
+            prog_ids.push(rest.to_string());
+        }
+    }
+    for name in extensions.iter().chain(prog_ids.iter()) {
+        let class_key = key(&format!(r"Software\Classes\{name}"));
+        let command = reg_string_value(root, &format!(r"{class_key}\shell\open\command"), "");
+        let default = reg_string_value(root, &class_key, "");
+        let ours = command
+            .as_deref()
+            .map(|c| contains_ci(c, &install_dir))
+            .unwrap_or(false)
+            || default
+                .as_deref()
+                .map(|d| prog_ids.iter().any(|p| p.eq_ignore_ascii_case(d)))
+                .unwrap_or(false);
+        if ours {
+            reg_delete_tree(root, &class_key);
+        }
+    }
+    // Explorer per-extension traces.
+    for ext in &extensions {
+        let file_exts = key(&format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}"
+        ));
+        let mut referenced = false;
+        for prog in &prog_ids {
+            let progids = format!(r"{file_exts}\OpenWithProgids");
+            if reg_value_names(root, &progids)
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(prog))
+            {
+                reg_delete_value(root, &progids, prog);
+                referenced = true;
+            }
+        }
+        if let Some(choice) = reg_string_value(root, &format!(r"{file_exts}\UserChoice"), "ProgId")
+        {
+            if prog_ids.iter().any(|p| p.eq_ignore_ascii_case(&choice)) {
+                reg_delete_tree(root, &format!(r"{file_exts}\UserChoice"));
+                referenced = true;
+            }
+        }
+        let open_with = format!(r"{file_exts}\OpenWithList");
+        for name in reg_value_names(root, &open_with) {
+            if let Some(value) = reg_string_value(root, &open_with, &name) {
+                if prog_ids.iter().any(|p| p.eq_ignore_ascii_case(&value))
+                    || contains_ci(&value, &install_dir)
+                {
+                    reg_delete_value(root, &open_with, &name);
+                    referenced = true;
+                }
+            }
+        }
+        if referenced {
+            // Nothing of ours left under FileExts\<ext>; remove the
+            // shell of the key too when it holds no other choices.
+            let remaining = reg_value_names(root, &format!(r"{file_exts}\OpenWithProgids")).len()
+                + reg_value_names(root, &open_with).len();
+            if remaining == 0 {
+                reg_delete_tree(root, &file_exts);
+            }
+        }
+    }
+
+    // App Paths entries pointing into the install dir.
+    for file in &cleanup.files {
+        if let Some(exe) = file.rsplit('/').next() {
+            if exe.to_lowercase().ends_with(".exe") {
+                for rel in [format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+                )] {
+                    let app_path = key(&rel);
+                    if let Some(target) = reg_string_value(root, &app_path, "") {
+                        if contains_ci(&target, &install_dir) {
+                            reg_delete_tree(root, &app_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Usage traces keyed by executable path: delete values whose
+    // name or data references the install dir.
+    for rel in [
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+        r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\ShowJumpView",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppBadgeUpdated",
+    ] {
+        let trace_key = key(rel);
+        for name in reg_value_names(root, &trace_key) {
+            if contains_ci(&name, &install_dir) {
+                reg_delete_value(root, &trace_key, &name);
+            }
+        }
+    }
+}
+
+fn cleanup_user_registry(cleanup: &UserRegistryCleanup) {
+    cleanup_user_hive(HKEY_CURRENT_USER, "", cleanup);
+    if let Ok(sid) = std::env::var("DROPKIT_USER_SID") {
+        if sid.starts_with("S-") {
+            cleanup_user_hive(HKEY_USERS, &format!("{sid}\\"), cleanup);
+        }
+    }
+    // App Paths is also checked under HKLM (machine-wide entries
+    // pointing into the install dir).
+    let install_dir = cleanup.install_dir.to_string_lossy().to_string();
+    for file in &cleanup.files {
+        if let Some(exe) = file.rsplit('/').next() {
+            if exe.to_lowercase().ends_with(".exe") {
+                let app_path =
+                    format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+                if let Some(target) = reg_string_value(HKEY_LOCAL_MACHINE, &app_path, "") {
+                    if contains_ci(&target, &install_dir) {
+                        reg_delete_tree(HKEY_LOCAL_MACHINE, &app_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn current_user_sid() -> Option<String> {
+    use windows::Win32::Foundation::{LocalFree, HANDLE};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_text = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_text).is_err() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_text.0.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text.0, len));
+        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+            sid_text.0 as *mut _,
+        )));
+        Some(sid)
     }
 }
