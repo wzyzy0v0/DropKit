@@ -60,9 +60,6 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
-    <!-- 发布后手动 ILLink 裁投影程序集用（PublishTrimmed 要求自包含）。 -->
-    <PackageReference Include="Microsoft.NET.ILLink.Tasks" Version="10.0.*"
-                      PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
@@ -88,30 +85,24 @@
           Condition="Exists('$(TargetDir)$(AssemblyName).pri') and !Exists('$(PublishDir)resources.pri')" />
   </Target>
 
-  <!-- 发布后裁剪投影程序集：partial 模式只裁标记为可裁剪的库
-       （Windows SDK / WinUI 投影占发布目录绝大部分），应用本体
-       作为根程序集完整保留。裁剪结果覆盖回发布目录。 -->
-  <Target Name="TrimProjectionAssemblies" AfterTargets="Publish">
+  <!-- 发布后裁剪投影程序集：PublishTrimmed 要求自包含，与框架依赖
+       定版冲突。做法是再跑一次自包含裁剪发布（partial，只裁标记
+       可裁剪的 SDK / WinUI 投影，应用本体作根保留），只把裁剪后的
+       投影 dll 覆盖回框架依赖发布目录，运行时与 apphost 不动。
+       DropKitTrimming 守卫防内层发布递归触发本目标。 -->
+  <Target Name="TrimProjectionAssemblies" AfterTargets="Publish"
+          Condition="'$(DropKitTrimming)' != 'true'">
+    <Exec Command="dotnet publish &quot;$(MSBuildProjectFullPath)&quot; -c $(Configuration) -r win-x64 --self-contained true -p:PublishTrimmed=true -p:TrimMode=partial -p:DropKitTrimming=true -o &quot;$(PublishDir)trimmed-selfcontained&quot;" />
     <ItemGroup>
-      <_TrimInput Include="$(PublishDir)DropKit.UI.dll" />
-      <_TrimInput Include="$(PublishDir)Microsoft.Windows.SDK.NET.dll" />
-      <_TrimInput Include="$(PublishDir)Microsoft.WinUI.dll" />
-      <_TrimInput Include="$(PublishDir)WinRT.Runtime.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.Windows.SDK.NET.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.WinUI.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.InteractiveExperiences.Projection.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.Web.WebView2.Core.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.Web.WebView2.Core.Projection.dll" />
+      <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\WinRT.Runtime.dll" />
     </ItemGroup>
-    <ItemGroup>
-      <_TrimRefDir Include="@(ReferencePath->'%(RootDir)%(Directory)')" />
-    </ItemGroup>
-    <ILLink AssemblyPaths="@(_TrimInput)"
-            RootAssemblyNames="DropKit.UI"
-            TrimMode="partial"
-            OutputDirectory="$(PublishDir)trimmed\"
-            ReferenceAssemblyPaths="$(PublishDir);@(_TrimRefDir)"
-            SingleWarn="false" />
-    <ItemGroup>
-      <_TrimmedOutput Include="$(PublishDir)trimmed\*.dll" />
-    </ItemGroup>
-    <Copy SourceFiles="@(_TrimmedOutput)" DestinationFolder="$(PublishDir)" />
-    <RemoveDir Directories="$(PublishDir)trimmed" />
+    <Copy SourceFiles="@(_TrimmedDll)" DestinationFolder="$(PublishDir)" />
+    <RemoveDir Directories="$(PublishDir)trimmed-selfcontained" />
   </Target>
 
 </Project>
