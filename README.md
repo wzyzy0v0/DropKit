@@ -48,7 +48,7 @@
 
 - 在 `installer.toml` 中声明应用信息、文件、组件、快捷方式、文件关联、URL 协议与自启动项，执行 `dropkit build` 生成单个 `Setup.exe`。
 - 每个文件单独 zstd 压缩并校验 SHA-256，安装包损坏时在安装前明确报错。
-- 安装器本体（stub）约 0.87 MiB，应用数据附加在文件尾部。带 WinUI
+- 安装器本体（stub）约 0.95 MiB，应用数据附加在文件尾部。带 WinUI
   界面的示例安装包约 2.6 MiB：前端发布目录约 5.4 MiB（投影程序集
   发布时裁剪），压缩后随包分发。
 - `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`），`feed` 生成更新清单，`sign` 给已打好的包补签。
