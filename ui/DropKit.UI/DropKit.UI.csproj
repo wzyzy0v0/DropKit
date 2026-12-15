@@ -1,0 +1,81 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    DropKit WinUI 3 前端（Phase 2）。
+    部署口径：unpackaged + framework-dependent，产物是一个目录，
+    由 dropkit build 的 ui-dir 选项整目录打进安装包（见 ui/README.md
+    与 docs/前端协议.md）。前端进程不提权，只经命名管道和协调进程通信。
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- .NET 10：当前 LTS 线，与 Windows App SDK 2.7 的支持矩阵对齐。 -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- 定版口径支持 Windows 10 1809+（17763）；19041 是编译期 API 面。 -->
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>DropKit.UI</RootNamespace>
+    <!-- 产物 exe 名固定为 DropKit.UI.exe，协议与打包默认值都按这个名字。 -->
+    <AssemblyName>DropKit.UI</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\assets\dropkit.ico</ApplicationIcon>
+
+    <!-- 只出 x64，与 stub / 安装包的架构口径一致。 -->
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+
+    <UseWinUI>true</UseWinUI>
+    <!-- unpackaged：不进 MSIX，协调进程解压到临时目录直接拉起 exe。 -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <!-- unpackaged 也要开 MSIX 工具链：否则 publish 不生成 resources.pri，
+         XAML 资源运行时找不到，启动即 XamlParseException（CI 实测）。 -->
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <!-- framework-dependent：不自包含 Windows App SDK（自包含约 72MB，
+         与单文件小体积口径冲突）；运行时缺失时协调进程回退原生界面。 -->
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <SelfContained>false</SelfContained>
+
+    <!-- 产物是整目录，不做单文件/裁剪：WinUI XAML 与反射场景下裁剪不安全，
+         单文件也会和 unpackaged 的文件布局打架。 -->
+    <PublishSingleFile>false</PublishSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+
+    <Nullable>enable</Nullable>
+    <!-- 协议字段多为可缺省，靠运行时容错解析；警告不升级为错误，
+         避免 CI 因 SDK 小版本的新警告整片红。 -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Windows App SDK 2.7.2：NuGet 当前稳定版（2026-12-15 核实）。
+         目标机需装 Windows App Runtime 2.7 框架包，缺失走回退界面。 -->
+    <!-- 只引 WinUI + Foundation 两个组件包，不引 Microsoft.WindowsAppSDK
+         元包：元包会带进 AI/ML、onnxruntime、DirectML 等几十 MB 前端用不到
+         的东西，和单文件小体积口径冲突。 -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- DropKit logo：引用仓库 assets/logo.png，发布时落到产物 Assets\logo.png，
+         界面运行时按 exe 所在目录加载（unpackaged 下不依赖 ms-appx 解析）。 -->
+    <Content Include="..\..\assets\logo.png" Link="Assets\logo.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- publish 默认不带 .pri（XAML 资源索引），缺了启动即 XamlParseException；
+       把构建输出里的 .pri 补进发布目录，统一叫 resources.pri。 -->
+  <Target Name="CopyPriToPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <_PriFiles Include="$(TargetDir)*.pri" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PriFiles)" DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true" Condition="'@(_PriFiles)' != ''" />
+    <Copy SourceFiles="$(TargetDir)$(AssemblyName).pri"
+          DestinationFiles="$(PublishDir)resources.pri"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(TargetDir)$(AssemblyName).pri') and !Exists('$(PublishDir)resources.pri')" />
+  </Target>
+
+</Project>

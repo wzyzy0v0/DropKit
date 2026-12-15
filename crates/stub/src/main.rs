@@ -1,0 +1,369 @@
+//! DropKit setup stub: thin shell over the engine.
+//!
+//! Dispatch:
+//! - `/worker` (internal): elevated worker for the GUI coordinator.
+//! - `/silent`, `/verysilent`: Phase 1 console path, unchanged
+//!   behaviour and exit codes.
+//! - `/uninstall` without `/silent`: graphical uninstall wizard
+//!   (confirm -> progress -> done), same skeleton as install.
+//! - otherwise: graphical wizard (WinUI front end if packed and the
+//!   Windows App Runtime is present, native fallback wizard otherwise),
+//!   unless `[ui] mode = "none"`. Off Windows the GUI path degrades to
+//!   the console install so Linux tests keep working.
+//!
+//! Windows subsystem is `windows`, not `console`: a console-subsystem
+//! stub makes Windows create a black console window on every
+//! double-click / Settings-uninstall / elevated-worker launch, which
+//! then has to be hidden after the fact (the flash users saw). GUI
+//! paths now never get a console. CLI paths (`/silent`, `/help`,
+//! console install/uninstall) call `attach_parent_console` first so
+//! output still lands in the invoking terminal; when stdout is
+//! already redirected (CI capture) it is left untouched.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+// Used by the Windows fallback wizard; on other platforms only its
+// unit tests exercise it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod strings;
+
+#[cfg(windows)]
+mod coordinator;
+#[cfg(windows)]
+mod fallback;
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+mod worker;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode as ProcExit;
+
+#[cfg(windows)]
+use engine::InstalledState;
+use engine::{
+    default_platform, install, parse_args, run_cleanup, uninstall, Error, ExitCode, InstallOptions,
+    InstallerArgs, Package, Platform, UiMode, HELP,
+};
+
+/// Attach to the parent process console for CLI output. No-op when
+/// stdout is already a valid handle (terminal inherited it, or it is
+/// redirected to a pipe/file by CI) and off Windows. When the stub
+/// was double-clicked there is no parent console and this fails
+/// quietly, which is fine: GUI paths never call it.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or(HANDLE::default());
+        if !out.is_invalid() && !out.0.is_null() {
+            return; // already have somewhere to print
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        // AttachConsole fills in std handles that were null; make
+        // sure both output handles point at the console.
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(which).unwrap_or(HANDLE::default());
+            if handle.is_invalid() || handle.0.is_null() {
+                let conout: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+                let file = windows::Win32::Storage::FileSystem::CreateFileW(
+                    windows::core::PCWSTR(conout.as_ptr()),
+                    windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0,
+                    windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                    None,
+                    windows::Win32::Storage::FileSystem::OPEN_EXISTING,
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                    None,
+                );
+                if let Ok(file) = file {
+                    let _ = SetStdHandle(which, file);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+fn main() -> ProcExit {
+    let platform = default_platform();
+    platform.harden_dll_search();
+
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = match parse_args(raw_args) {
+        Ok(a) => a,
+        Err(e) => {
+            attach_parent_console();
+            eprintln!("{e}");
+            return ProcExit::from(e.exit_code() as u8);
+        }
+    };
+    // Running as uninstall.exe (the copy placed in the install dir)
+    // implies uninstall mode, matching user expectations. The worker
+    // copy is never named uninstall.exe, but guard anyway.
+    if !args.uninstall && !args.worker {
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.file_stem().map(|s| s == "uninstall").unwrap_or(false) {
+                args.uninstall = true;
+            }
+        }
+    }
+    if args.help {
+        attach_parent_console();
+        print!("{HELP}");
+        return ProcExit::SUCCESS;
+    }
+
+    // Detached post-uninstall cleanup helper (copy of this exe in
+    // %TEMP%): waits for the uninstaller to exit, then removes the
+    // install directory tree with retries. No payload, no GUI, no
+    // elevation prompt (inherits the uninstaller's token).
+    if let Some(dir) = &args.cleanup_dir {
+        let code = run_cleanup(dir, args.wait_pid.unwrap_or(0), args.cleanup_keep);
+        std::process::exit(code);
+    }
+
+    if args.worker {
+        return run_worker_mode(&args, platform.as_ref());
+    }
+
+    if !args.silent {
+        // Graphical path candidate (install, or uninstall wizard when
+        // /uninstall came from Settings / uninstall.exe double-click).
+        // The manifest decides: `[ui] mode = "none"` means console.
+        // Reading the package first also means an unpackaged stub
+        // errors before any UAC prompt.
+        match std::env::current_exe()
+            .map_err(Error::from)
+            .and_then(|exe| Package::open(&exe))
+        {
+            Ok(package) => {
+                if package.manifest.spec.ui.mode != UiMode::None {
+                    #[cfg(windows)]
+                    {
+                        let mode = if args.uninstall {
+                            let dir = uninstall_dir(&args);
+                            match dir
+                                .as_ref()
+                                .and_then(|d| InstalledState::load(d).map(|s| (d.clone(), s)))
+                            {
+                                Some((dir, state)) => {
+                                    // No process may sit inside the
+                                    // install directory while it is
+                                    // deleted: relaunch the coordinator
+                                    // from %TEMP% (NSIS-style) and let
+                                    // this copy exit. The worker then
+                                    // also runs from %TEMP%, and the
+                                    // cleanup helper can remove the
+                                    // whole tree, folder-open included.
+                                    if !args.gui_relocated {
+                                        if let Some(code) = relocate_gui_uninstall(&args, &dir) {
+                                            std::process::exit(code);
+                                        }
+                                    }
+                                    coordinator::GuiMode::Uninstall { dir, state }
+                                }
+                                // No install state: fall through to the
+                                // console path for the same error/exit
+                                // code as before.
+                                None => {
+                                    drop(package);
+                                    return run_console(&args, platform.as_ref());
+                                }
+                            }
+                        } else {
+                            coordinator::GuiMode::Install
+                        };
+                        let code = coordinator::run_gui(package, platform.as_ref(), &args, mode);
+                        std::process::exit(code);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        drop(package);
+                        // Fall through to the console path below.
+                    }
+                }
+            }
+            Err(e) => {
+                if args.uninstall {
+                    // Uninstall must work even if the payload is
+                    // damaged: the console path only needs state.json.
+                    return run_console(&args, platform.as_ref());
+                }
+                attach_parent_console();
+                eprintln!("error: {e}");
+                std::process::exit(e.exit_code() as i32);
+            }
+        }
+    }
+
+    run_console(&args, platform.as_ref())
+}
+
+fn run_worker_mode(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
+    let (Some(pipe), Some(token)) = (&args.pipe, &args.token) else {
+        eprintln!("invalid arguments: /worker requires /pipe=NAME and /token=HEX");
+        return ProcExit::from(ExitCode::InvalidArgs as u8);
+    };
+    #[cfg(windows)]
+    {
+        let code = worker::run_worker(pipe, token, platform);
+        std::process::exit(code);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe, token, platform);
+        eprintln!("worker mode is only supported on Windows");
+        ProcExit::from(ExitCode::InvalidArgs as u8)
+    }
+}
+
+/// Install directory for uninstall: explicit /dir, or the directory
+/// this uninstall.exe lives in.
+#[cfg(windows)]
+fn uninstall_dir(args: &InstallerArgs) -> Option<PathBuf> {
+    match &args.dir {
+        Some(d) => Some(d.clone()),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf())),
+    }
+}
+
+/// Copy this exe to %TEMP% and relaunch the GUI uninstall from
+/// there. Returns Some(exit code) when the relaunch was spawned
+/// (this process should exit), None to run in place (copy/spawn
+/// failed; the cleanup helper retry loop still covers deletion).
+#[cfg(windows)]
+fn relocate_gui_uninstall(args: &InstallerArgs, dir: &std::path::Path) -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    // Only needed when we actually live inside the install dir.
+    let parent = exe.parent()?;
+    let same = parent
+        .canonicalize()
+        .ok()
+        .zip(dir.canonicalize().ok())
+        .map(|(a, b)| a == b)
+        .unwrap_or(false);
+    if !same {
+        return None;
+    }
+    let temp_dir = std::env::temp_dir()
+        .join("DropKit")
+        .join(format!("gui-uninstall-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).ok()?;
+    let copy = temp_dir.join("uninstall.exe");
+    std::fs::copy(&exe, &copy).ok()?;
+    let mut cmd = std::process::Command::new(&copy);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("/uninstall")
+        .arg(format!("/dir={}", dir.display()))
+        .arg("/gui-relocated")
+        .current_dir(&temp_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(log) = &args.log {
+        cmd.arg(format!("/log={}", log.display()));
+    }
+    cmd.spawn().ok()?;
+    Some(0)
+}
+
+/// Phase 1 path: elevate if needed, then install/uninstall with
+/// console (or silent) logging. Behaviour and exit codes unchanged.
+fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
+    attach_parent_console();
+    // Per-machine install: elevate first, before touching anything.
+    // The /elevated marker prevents an elevation loop if the relaunched
+    // process still reports non-admin.
+    if !platform.is_admin() {
+        if args.elevated {
+            eprintln!("still not running as administrator after elevation");
+            return ProcExit::from(ExitCode::ElevationFailed as u8);
+        }
+        return match platform.elevate_and_rerun() {
+            Ok(code) => ProcExit::from(code.clamp(0, 255) as u8),
+            Err(e) => {
+                eprintln!("{e}");
+                ProcExit::from(e.exit_code() as u8)
+            }
+        };
+    }
+
+    let mut log_file: Option<std::fs::File> = None;
+    if let Some(log_path) = &args.log {
+        match std::fs::File::create(log_path) {
+            Ok(f) => log_file = Some(f),
+            Err(e) => {
+                eprintln!("cannot create log file {}: {e}", log_path.display());
+                return ProcExit::from(ExitCode::GenericFailure as u8);
+            }
+        }
+    }
+    let silent = args.silent;
+    let mut log = |msg: &str| {
+        if !silent {
+            println!("{msg}");
+        }
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "{msg}");
+        }
+    };
+
+    let self_exe = std::env::current_exe().ok();
+    let result: engine::Result<()> = (|| {
+        if args.uninstall {
+            // Uninstall needs the install dir: explicit /dir, or the
+            // directory this uninstall.exe lives in.
+            let dir: PathBuf = match &args.dir {
+                Some(d) => d.clone(),
+                None => self_exe
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                    .ok_or_else(|| {
+                        Error::InvalidArgs("cannot determine install directory".into())
+                    })?,
+            };
+            uninstall(&dir, platform, &mut log)
+        } else {
+            let exe = self_exe
+                .clone()
+                .ok_or_else(|| Error::Payload("cannot locate own executable".into()))?;
+            let mut package = Package::open(&exe)?;
+            let options = InstallOptions {
+                dir_override: args.dir.clone(),
+                components: args.components.clone(),
+                allow_downgrade: args.allow_downgrade,
+                self_exe: self_exe.clone(),
+                fail_after_steps: None,
+                desktop_shortcut: None,
+                start_menu_shortcut: None,
+            };
+            install(&mut package, platform, &options, &mut log).map(|_| ())
+        }
+    })();
+
+    match result {
+        Ok(()) => ProcExit::SUCCESS,
+        Err(e) => {
+            log(&format!("error: {e}"));
+            if !silent {
+                eprintln!("error: {e}");
+            }
+            // Exit codes above 255 (3010) cannot pass through
+            // std::process::ExitCode; use process::exit for exactness.
+            std::process::exit(e.exit_code() as i32);
+        }
+    }
+}
