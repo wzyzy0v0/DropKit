@@ -483,6 +483,26 @@ fn build_resource_section(resources: &[Resource], section_rva: u32) -> Vec<u8> {
     out
 }
 
+/// Standard PE checksum: folded sum of 16-bit words (the
+/// checksum field itself counted as zero) plus the file length.
+fn pe_checksum(data: &[u8], checksum_off: usize) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        if i != checksum_off && i != checksum_off + 2 {
+            sum += u16::from_le_bytes([data[i], data[i + 1]]) as u32;
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        i += 2;
+    }
+    if i < data.len() {
+        sum += data[i] as u32;
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum + data.len() as u32
+}
+
 /// Replace the icon resources of `stub` with the images from
 /// `ico`. Returns the rewritten stub bytes; the payload is
 /// appended after them by the caller as usual.
@@ -594,11 +614,16 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
     out.resize(raw_ptr as usize + new_raw_size as usize, 0);
     out.extend_from_slice(&stub[rsrc_raw_end as usize..]);
 
-    // Patch headers: section sizes, resource directory size, and
-    // clear the checksum (loaders accept 0). SizeOfImage is
-    // unchanged: no section VA moves.
+    // Patch headers: section sizes and resource directory size,
+    // never shrinking either below the original when the rebuilt
+    // section fits. SizeOfImage is unchanged: no section VA moves.
     let section_header = layout.section_table + rsrc * 40;
-    put_u32(&mut out, section_header + 8, section.len() as u32);
+    let old_virtual_size = section_field(stub, &layout, rsrc, 8)?;
+    put_u32(
+        &mut out,
+        section_header + 8,
+        old_virtual_size.max(section.len() as u32),
+    );
     put_u32(&mut out, section_header + 16, new_raw_size);
     let dirs = layout.optional_header
         + if u16_at(stub, layout.optional_header)? == 0x20b {
@@ -607,8 +632,12 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
             96
         };
     put_u32(&mut out, dirs + 2 * 8, virtual_address);
-    put_u32(&mut out, dirs + 2 * 8 + 4, section.len() as u32);
-    put_u32(&mut out, layout.optional_header + 64, 0);
+    let old_dir_size = u32_at(stub, dirs + 2 * 8 + 4)?;
+    put_u32(
+        &mut out,
+        dirs + 2 * 8 + 4,
+        old_dir_size.max(section.len() as u32),
+    );
     if delta != 0 {
         let shift = |value: u32| -> u32 {
             if value >= rsrc_raw_end {
@@ -666,6 +695,12 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
+
+    // Recompute the PE checksum over the rewritten image instead
+    // of leaving the linker's (now stale) value or zero.
+    put_u32(&mut out, layout.optional_header + 64, 0);
+    let checksum = pe_checksum(&out, layout.optional_header + 64);
+    put_u32(&mut out, layout.optional_header + 64, checksum);
 
     // Verify by re-parsing what we produced: the group must be
     // there and every image byte-identical to the source .ico.
