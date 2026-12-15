@@ -933,7 +933,9 @@ jobs:
           $reg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.update-test"
           if ($reg.DisplayVersion -ne "1.1.0") { throw "卸载登记 DisplayVersion 应为 1.1.0，实际 $($reg.DisplayVersion)" }
           Write-Host "增量升级 OK：只下改动、删旧文件、state 与卸载登记同步 1.1.0"
-          # 坏哈希 1.2.0：中止且安装原样不动，退出码 4。
+          # 坏哈希 1.2.0：hello 再改一版使它进入下载列表，
+          # 然后篡改 feed 侧文件，中止且安装原样不动，退出码 4。
+          Set-Content (Join-Path $src "hello.txt") "v3 expected" -NoNewline
           (Get-Content $config -Raw).Replace('version = "1.1.0"', 'version = "1.2.0"') | Set-Content $config
           .\target\release\dropkit.exe feed $config --out $feed --base-url files --copy-to (Join-Path $feedDir "files")
           Set-Content (Join-Path $feedDir "files\hello.txt") "tampered!" -NoNewline
