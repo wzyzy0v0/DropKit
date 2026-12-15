@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -95,11 +96,10 @@ public sealed class ProtocolClient : IDisposable
         // hello 是连上后的第一条，带协议版本与会话令牌防冒充，
         // 并声明本前端支持的能力（capabilities），协调进程只下发
         // 交集里能力对应的数据；旧协调进程不认识此字段会直接忽略。
-        var capabilities = new JsonArray();
-        foreach (var capability in FrontendCapabilities.All)
-        {
-            capabilities.Add(JsonValue.Create(capability));
-        }
+        var capabilities = new JsonArray(
+            FrontendCapabilities.All
+                .Select(capability => (JsonNode?)JsonValue.Create(capability))
+                .ToArray());
         await SendJsonAsync(new JsonObject
         {
             ["type"] = "hello",
@@ -114,11 +114,10 @@ public sealed class ProtocolClient : IDisposable
 
     public Task SendInstallAsync(InstallOptions options)
     {
-        var components = new JsonArray();
-        foreach (var component in options.Components)
-        {
-            components.Add(JsonValue.Create(component));
-        }
+        var components = new JsonArray(
+            options.Components
+                .Select(component => (JsonNode?)JsonValue.Create(component))
+                .ToArray());
         var answers = new JsonObject();
         foreach (var (pageId, value) in options.Answers)
         {
@@ -144,12 +143,10 @@ public sealed class ProtocolClient : IDisposable
 
         static JsonArray ChoicesArray(string[] choices)
         {
-            var array = new JsonArray();
-            foreach (var choice in choices)
-            {
-                array.Add(JsonValue.Create(choice));
-            }
-            return array;
+            return new JsonArray(
+                choices
+                    .Select(choice => (JsonNode?)JsonValue.Create(choice))
+                    .ToArray());
         }
     }
 

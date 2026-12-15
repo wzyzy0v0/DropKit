@@ -101,7 +101,11 @@
       <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\Microsoft.Web.WebView2.Core.Projection.dll" />
       <_TrimmedDll Include="$(PublishDir)trimmed-selfcontained\WinRT.Runtime.dll" />
     </ItemGroup>
-    <Copy SourceFiles="@(_TrimmedDll)" DestinationFolder="$(PublishDir)" />
+    <!-- 裁剪后不存在的 dll 说明不可达，连发布目录里的原件一并删。 -->
+    <Copy SourceFiles="@(_TrimmedDll)" DestinationFolder="$(PublishDir)"
+          Condition="Exists('%(_TrimmedDll.FullPath)')" />
+    <Delete Files="$(PublishDir)%(_TrimmedDll.Filename)%(_TrimmedDll.Extension)"
+            Condition="!Exists('%(_TrimmedDll.FullPath)')" />
     <RemoveDir Directories="$(PublishDir)trimmed-selfcontained" />
   </Target>
 
