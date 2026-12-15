@@ -11,6 +11,7 @@ pub mod cleanup;
 pub mod config;
 pub mod dependencies;
 pub mod error;
+pub mod fetch;
 pub mod hooks;
 pub mod install;
 pub mod journal;
@@ -27,9 +28,13 @@ pub use args::{parse_args, InstallerArgs, HELP};
 pub use cleanup::run_cleanup;
 pub use config::{
     default_min_progress_ms, AnswerValue, CustomPageDef, CustomPageKind, CustomPageOption,
-    InstallerSpec, UiConfig, UiMode, UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
+    Dependency, DependencyAction, DependencyKind, InstallerSpec, SigningConfig, UiConfig, UiMode,
+    UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
 };
-pub use dependencies::{DependencyChecker, DependencyStatus, UnknownDependencyChecker};
+pub use dependencies::{
+    ensure_dependencies, DependencyChecker, DependencyStatus, SystemDependencyChecker,
+    UnknownDependencyChecker,
+};
 pub use error::{Error, ExitCode, Result};
 pub use hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
 pub use install::{
@@ -44,4 +49,8 @@ pub use package::{
 };
 pub use pe_icon::{parse_ico, replace_pe_icon};
 pub use platform::{default_platform, Platform, UninstallInfo};
-pub use signing::{NoopSigner, Signer};
+pub use signing::{authenticode_table, NoopSigner, Signer, SigntoolSigner};
+pub use update::{
+    apply_update, check_update, feed_for_release, FeedFile, FeedRelease, UpdateCheck, UpdateFeed,
+    UpdateOutcome,
+};

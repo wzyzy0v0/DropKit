@@ -1,13 +1,124 @@
-//! DropKit packaging CLI: init / validate / build / inspect.
+//! DropKit packaging CLI: init / validate / build / inspect / feed / sign.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use engine::{
-    build_package_with_frontend, collect_files, collect_frontend_files, read_app_icon,
-    read_license_text, FrontendSource, InstallerSpec, Package,
+    build_package_with_frontend, collect_files, collect_frontend_files, feed_for_release,
+    read_app_icon, read_license_text, FrontendSource, InstallerSpec, Package, Signer,
+    SigntoolSigner,
 };
+
+/// Authenticode signing options, shared by `build` and `sign`.
+/// Resolution order: these flags, then DROPKIT_* environment
+/// variables, then the config `[signing]` section (build only).
+/// The .pfx password is read from DROPKIT_CERT_PASSWORD only.
+#[derive(Args, Clone, Default)]
+struct SigningArgs {
+    /// Path to signtool.exe
+    #[arg(long)]
+    signtool: Option<PathBuf>,
+    /// SHA-1 thumbprint of a code-signing certificate in the
+    /// current user's certificate store
+    #[arg(long)]
+    cert_thumbprint: Option<String>,
+    /// Path to a .pfx certificate file
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+    /// RFC 3161 timestamp server URL (https://)
+    #[arg(long)]
+    timestamp_url: Option<String>,
+    /// Do not sign, even when a certificate is configured
+    #[arg(long)]
+    no_sign: bool,
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Resolve signing options; `Ok(None)` means do not sign.
+fn resolve_signer(
+    args: &SigningArgs,
+    spec: Option<&InstallerSpec>,
+    config_dir: Option<&Path>,
+) -> Result<Option<SigntoolSigner>, String> {
+    if args.no_sign {
+        return Ok(None);
+    }
+    let config = spec.and_then(|spec| spec.signing.clone());
+    if let Some(config) = &config {
+        if config.enabled == Some(false)
+            && args.cert_thumbprint.is_none()
+            && args.cert_file.is_none()
+        {
+            return Ok(None);
+        }
+    }
+    let thumbprint = args
+        .cert_thumbprint
+        .clone()
+        .or_else(|| env_var("DROPKIT_CERT_THUMBPRINT"))
+        .or_else(|| config.as_ref().and_then(|c| c.cert_thumbprint.clone()));
+    let cert_file = args
+        .cert_file
+        .clone()
+        .or_else(|| env_var("DROPKIT_CERT_FILE").map(PathBuf::from))
+        .or_else(|| {
+            config.as_ref().and_then(|c| {
+                c.cert_file.as_ref().map(|file| {
+                    let path = PathBuf::from(file);
+                    match config_dir {
+                        Some(dir) if path.is_relative() => dir.join(path),
+                        _ => path,
+                    }
+                })
+            })
+        });
+    if thumbprint.is_none() && cert_file.is_none() {
+        // Signing was explicitly requested in config but no
+        // certificate is available: fail loudly instead of
+        // shipping an unsigned package by accident.
+        if config.as_ref().and_then(|c| c.enabled) == Some(true) {
+            return Err(
+                "[signing] enabled = true but no certificate configured (cert_thumbprint, cert_file, or DROPKIT_CERT_* environment)"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    let signtool = args
+        .signtool
+        .clone()
+        .or_else(|| env_var("DROPKIT_SIGNTOOL").map(PathBuf::from))
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|c| c.signtool.clone())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            PathBuf::from(if cfg!(windows) {
+                "signtool.exe"
+            } else {
+                "signtool"
+            })
+        });
+    let timestamp_url = args
+        .timestamp_url
+        .clone()
+        .or_else(|| env_var("DROPKIT_TIMESTAMP_URL"))
+        .or_else(|| config.as_ref().and_then(|c| c.timestamp_url.clone()));
+    Ok(Some(SigntoolSigner {
+        signtool,
+        cert_thumbprint: thumbprint,
+        cert_file,
+        cert_password_env: "DROPKIT_CERT_PASSWORD".into(),
+        timestamp_url,
+        description: spec.map(|spec| spec.app.name.clone()),
+    }))
+}
 
 #[derive(Parser)]
 #[command(name = "dropkit", about = "DropKit packaging tool", version)]
@@ -50,6 +161,31 @@ enum Command {
         /// the stub only launches it when that framework package exists
         #[arg(long, default_value = "2.7")]
         ui_runtime_version: String,
+        #[command(flatten)]
+        signing: SigningArgs,
+    },
+    /// Write an update feed (feed.json) for this config's release
+    Feed {
+        config: PathBuf,
+        /// Where to write the feed JSON
+        #[arg(long)]
+        out: PathBuf,
+        /// Prefix for each file's download source: an https://
+        /// base URL or a relative directory (e.g. "files").
+        /// Without it, files sit next to the feed at their
+        /// install paths.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Also copy the release files into this directory
+        /// (mirroring install paths) for upload next to the feed
+        #[arg(long)]
+        copy_to: Option<PathBuf>,
+    },
+    /// Sign a built package with signtool (Authenticode)
+    Sign {
+        package: PathBuf,
+        #[command(flatten)]
+        signing: SigningArgs,
     },
     /// Show what is inside a packaged setup executable
     Inspect {
@@ -91,6 +227,30 @@ source = "app"
 # label = "Documentation"
 # default = true
 # component = "docs"
+#
+# Dependencies detected before install (kind: windows-app-runtime,
+# dotnet, webview2, vcredist, custom). action: prompt (stop, exit 7),
+# install (download, verify sha256, silent-install), warn.
+# [[dependencies]]
+# id = "webview2"
+# name = "Microsoft Edge WebView2 Runtime"
+# kind = "webview2"
+# action = "install"
+# url = "https://example.com/webview2-setup.exe"
+# silent_args = "/silent /install"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+#
+# Incremental updates: publish feed.json (dropkit feed) plus the
+# release files; the installed setup updates with /update.
+# [update]
+# feed_url = "https://example.com/my-app/feed.json"
+# channel = "stable"
+#
+# Authenticode signing after packaging (external signtool; the
+# certificate is yours to supply). Password via DROPKIT_CERT_PASSWORD.
+# [signing]
+# cert_thumbprint = "0000000000000000000000000000000000000000"
+# timestamp_url = "https://timestamp.example.com"
 "#;
 
 fn load_spec(config: &Path) -> Result<(InstallerSpec, PathBuf), String> {
@@ -147,6 +307,17 @@ fn run(cli: Cli) -> Result<(), String> {
             if !spec.ui.pages.is_empty() {
                 println!("custom pages: {}", spec.ui.pages.len());
             }
+            if !spec.dependencies.is_empty() {
+                println!("dependencies: {}", spec.dependencies.len());
+            }
+            if let Some(update) = &spec.update {
+                println!(
+                    "update feed: {} (channel {}, enabled {})",
+                    update.feed_url.as_deref().unwrap_or("not set"),
+                    update.channel(),
+                    update.enabled
+                );
+            }
             Ok(())
         }
         Command::Build {
@@ -157,6 +328,7 @@ fn run(cli: Cli) -> Result<(), String> {
             ui_dir,
             ui_exe,
             ui_runtime_version,
+            signing,
         } => {
             if !(1..=22).contains(&level) {
                 return Err("zstd level must be between 1 and 22".into());
@@ -192,6 +364,70 @@ fn run(cli: Cli) -> Result<(), String> {
                 stub_bytes.len(),
                 package.len() - stub_bytes.len()
             );
+            if let Some(signer) = resolve_signer(&signing, Some(&spec), Some(&base))? {
+                signer.sign(&out).map_err(|e| e.to_string())?;
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                println!("signed {} ({size} bytes)", out.display());
+            }
+            Ok(())
+        }
+        Command::Feed {
+            config,
+            out,
+            base_url,
+            copy_to,
+        } => {
+            let (spec, base) = load_spec(&config)?;
+            let collected = collect_files(&spec, &base).map_err(|e| e.to_string())?;
+            let mut entries = Vec::new();
+            for (disk, dest, _component) in &collected {
+                let data = std::fs::read(disk)
+                    .map_err(|e| format!("cannot read {}: {e}", disk.display()))?;
+                entries.push((
+                    dest.clone(),
+                    data.len() as u64,
+                    engine::package::sha256_hex(&data),
+                ));
+                if let Some(copy_to) = &copy_to {
+                    let target = copy_to.join(dest.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                    }
+                    std::fs::write(&target, &data)
+                        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+                }
+            }
+            let feed = feed_for_release(&spec, entries, base_url.as_deref());
+            let json = serde_json::to_string_pretty(&feed).map_err(|e| e.to_string())?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                }
+            }
+            std::fs::write(&out, json)
+                .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+            println!(
+                "wrote {} ({} {}, {} file(s))",
+                out.display(),
+                spec.app.id,
+                spec.app.version,
+                feed.releases[0].files.len()
+            );
+            Ok(())
+        }
+        Command::Sign { package, signing } => {
+            let opened = Package::open(&package).map_err(|e| e.to_string())?;
+            let spec = opened.manifest.spec.clone();
+            drop(opened);
+            let signer = resolve_signer(&signing, Some(&spec), None)?.ok_or_else(|| {
+                "no certificate configured: pass --cert-thumbprint or --cert-file, or set DROPKIT_CERT_THUMBPRINT / DROPKIT_CERT_FILE"
+                    .to_string()
+            })?;
+            signer.sign(&package).map_err(|e| e.to_string())?;
+            let size = std::fs::metadata(&package).map(|m| m.len()).unwrap_or(0);
+            println!("signed {} ({size} bytes)", package.display());
             Ok(())
         }
         Command::Inspect { package, json } => {
@@ -234,6 +470,22 @@ fn run(cli: Cli) -> Result<(), String> {
                     None => println!("icon: none"),
                 }
                 println!("custom pages: {}", spec.ui.pages.len());
+                match opened.authenticode {
+                    Some((offset, size)) => {
+                        println!("signed: yes (certificate table {size} bytes at offset {offset})")
+                    }
+                    None => println!("signed: no"),
+                }
+                println!("dependencies: {}", spec.dependencies.len());
+                match &spec.update {
+                    Some(update) => println!(
+                        "update feed: {} (channel {}, enabled {})",
+                        update.feed_url.as_deref().unwrap_or("not set"),
+                        update.channel(),
+                        update.enabled
+                    ),
+                    None => println!("update feed: none"),
+                }
                 println!("files: {}", manifest.files.len());
                 for f in &manifest.files {
                     println!(

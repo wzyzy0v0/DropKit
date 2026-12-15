@@ -81,17 +81,39 @@
 
 per-machine 安装写的是 HKLM 的 Run 键，所有用户登录都会启动。慎用。
 
-## [[dependencies]] 依赖项（仅 schema 占位）
+## [[dependencies]] 依赖项
 
-字段先定下来，目前只解析和校验，不会真的检测或安装依赖。写了依赖也不会拦安装；依赖不满足的退出码 7 是给后续阶段留的。
+安装前逐项真检测；缺失时按 `action` 处理。检测不到（自定义依赖没写检测规则等）只警告、不拦安装。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `id` | string | 是 | 依赖标识 |
+| `id` | string | 是 | 依赖标识。写已知别名（`webview2`、`dotnet`、`windows-app-runtime`、`vcredist`）时可省略 `kind` |
 | `name` | string | 是 | 显示名，如「Microsoft Edge WebView2 Runtime」 |
-| `url` | string | 否 | 依赖安装包下载地址 |
-| `silent_args` | string | 否 | 依赖安装包的静默参数 |
-| `sha256` | string | 否 | 依赖安装包的 sha256，64 位十六进制。后续阶段下载后先验哈希再运行 |
+| `kind` | string | 否 | `windows-app-runtime`（框架包登记）、`dotnet`（共享框架目录+注册表）、`webview2`（EdgeUpdate 客户端键版本）、`vcredist`（VC 运行库注册表+System32 DLL）、`custom`（默认，靠下面两项规则） |
+| `min_version` | string | 否 | 最低版本，如 `2.7`、`10.0`、`14.40`。不写表示装了任意版本即可。Windows App Runtime 按 major.minor 匹配框架包 |
+| `action` | string | 否 | 缺失动作：`install` 下载补装、`prompt` 停下报错（退出码 7，点名缺什么）、`warn` 警告后继续。缺省：同时写了 `url` 与 `sha256` 时 `install`，否则 `prompt` |
+| `required` | bool | 否 | 缺省 `true`。`false` 时缺失只警告 |
+| `url` | string | 否 | 依赖安装包来源：`https://`、`file://` 或本地路径。`http://` 拒绝 |
+| `silent_args` | string | 否 | 依赖安装包的静默参数（`.msi` 自动走 `msiexec /i`） |
+| `sha256` | string | 否 | 依赖安装包的 sha256，64 位十六进制。下载后先验哈希再运行；`action = "install"` 时必填 |
+| `framework` | string | 否 | `kind = "dotnet"` 的共享框架名，如 `Microsoft.WindowsDesktop.App`，缺省 `Microsoft.NETCore.App` |
+| `registry_key` | string | 否 | `custom` 检测：注册表键，可带 `HKLM\` / `HKCU\` 前缀（缺省 HKLM） |
+| `registry_value_name` | string | 否 | `custom` 检测：值名，缺省为键的默认值 |
+| `registry_value_contains` | string | 否 | `custom` 检测：注册表值须包含的子串。写了 `min_version` 时值还须是够新的版本号 |
+| `file_path` | string | 否 | `custom` 检测：须存在的文件，支持 `%VAR%` 与 `{ProgramFiles}` 展开 |
+
+补装在安装事务开始前进行（提权进程内）：下载到临时目录、验 sha256、带静默参数运行（退出码 0 或 3010 算成功）、再检测一次，仍不满足则退出码 7 且不装应用。HTTPS 下载走系统 `curl`（Windows 10 1803+ 自带）。
+
+```toml
+[[dependencies]]
+id = "webview2"
+name = "Microsoft Edge WebView2 Runtime"
+kind = "webview2"
+action = "install"
+url = "https://example.com/webview2-setup.exe"
+silent_args = "/silent /install"
+sha256 = "<安装包的 sha256>"
+```
 
 ## [ui] 图形向导
 
@@ -137,14 +159,45 @@ default = true
 component = "docs"
 ```
 
-## [update] 更新 feed（预留，暂不生效）
+## [update] 增量更新
 
-字段先定下来，现在只解析校验，不联网、不检查更新。更新 feed 清单结构（版本、文件块哈希等）定义在 engine 的 `update` 模块，挂钩点就是这里的 `feed_url`。
+feed 是 JSON 清单：`app_id`、`channel`、`releases[]`，每个 release 有 `version` 与完整文件列表（`path`、`size`、`sha256`、`url`）。发布用打包工具生成：
+
+```powershell
+dropkit feed installer.toml --out feed.json --base-url https://example.com/my-app/files --copy-to upload\files
+```
+
+把 `feed.json` 与文件一起上传即可。文件 `url` 可以是绝对地址，也可以相对 feed 位置（如 `--base-url files` 表示文件在 feed 同目录的 `files/` 下）。
+
+已安装的应用用安装包（或安装目录里的 `uninstall.exe`）更新：
+
+```powershell
+.\HelloSetup.exe /check-update            # 只查不改，不提权
+.\HelloSetup.exe /update /silent          # 下载改动文件并应用，提权
+.\HelloSetup.exe /update /feed=D:\mirror\feed.json   # 临时换 feed 源
+```
+
+更新只下载与已安装 `state.json` 哈希对比有改动或新增的文件，逐文件验 sha256（验不过整单中止、安装原样不动），然后走 journal 事务应用：写改动、删已移除文件、同步 `state.json` 与卸载登记版本，失败全量回滚。没有新版时 `/update` 直接成功退出。图形向导不主动弹更新提示，更新入口就是上面的参数。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `feed_url` | string | 否 | 更新 feed 清单的 HTTPS 地址 |
-| `channel` | string | 否 | 发布通道，如 `stable`（默认口径）、`beta` |
+| `enabled` | bool | 否 | 总开关，缺省 `true`。`false` 时 `/check-update`、`/update` 直接报错 |
+| `feed_url` | string | 否 | feed 来源：`https://`、`file://` 或本地路径。`http://` 拒绝 |
+| `channel` | string | 否 | 发布通道，如 `stable`（默认）、`beta`。feed 的 `channel` 与它不一致时拒绝 |
+
+## [signing] 代码签名（打包时）
+
+打包后调用外部 signtool 给整个 Setup.exe 做 Authenticode 签名，证书由发布者自备。配置、打包参数、环境变量三处可写，优先级参数 > 环境变量 > 配置。这一段只在打包时用，不进安装包 manifest。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | 否 | 写了证书时缺省 `true`。`enabled = true` 却没配证书时打包直接报错，不静默出未签名包 |
+| `signtool` | string | 否 | signtool.exe 路径，缺省找 PATH |
+| `cert_thumbprint` | string | 否 | 当前用户证书库里代码签名证书的 SHA-1 指纹（40 位十六进制） |
+| `cert_file` | string | 否 | `.pfx` 证书文件，相对配置文件目录。密码只读环境变量 `DROPKIT_CERT_PASSWORD`，不写进配置 |
+| `timestamp_url` | string | 否 | RFC 3161 时间戳服务 `https://` 地址 |
+
+对应打包参数：`--signtool`、`--cert-thumbprint`、`--cert-file`、`--timestamp-url`、`--no-sign`；环境变量：`DROPKIT_SIGNTOOL`、`DROPKIT_CERT_THUMBPRINT`、`DROPKIT_CERT_FILE`、`DROPKIT_CERT_PASSWORD`、`DROPKIT_TIMESTAMP_URL`。已打好的包可用 `dropkit sign <setup.exe> --cert-thumbprint <指纹>` 补签；`dropkit inspect` 会报是否已签名。签名与包格式的兼容方式见 [包格式.md](包格式.md)。
 
 ## [extensions] 扩展命名空间
 
@@ -233,5 +286,5 @@ license = "license.txt"
 - `[[associations]]` 的 `extension` 必须以点开头、只含字母数字；`prog_id` 非空。同一扩展名不许重复声明。
 - `[[protocols]]` 的 `scheme` 必须小写字母开头，只含小写字母、数字、`+`、`-`、`.`；不许和已有协议重复声明。
 - `[autostart]` 启用时 `name` 和 `target` 必填，`target` 必须是相对路径。
-- `[[dependencies]]` 的 `sha256` 如果写了，必须是 64 位十六进制字符串；`url` 如果写了，必须是 `https://` 开头。
+- `[[dependencies]]` 的 `sha256` 如果写了，必须是 64 位十六进制字符串；`action = "install"` 必须同时写 `url` 与 `sha256`；`min_version` 必须是点分数字版本；依赖 `id` 不许重复。
 - 认不出的字段名报错，不默默忽略，免得拼写错误（比如把 `version` 写成 `verison`）到安装时才发现。唯一例外是 `[extensions]` 命名空间，里面任意键值都接受并原样进 manifest。

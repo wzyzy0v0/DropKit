@@ -859,6 +859,293 @@ jobs:
           }
           Write-Host "图形打包器 OK: 生成、静默安装、卸载零残留"
 
+      - name: 增量更新（本地 feed：改一、加一、删一、坏哈希回滚）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run-Setup([string]$Exe, [string[]]$SetupArgs) {
+            $outFile = Join-Path $env:RUNNER_TEMP "setup-stdout.txt"
+            $errFile = Join-Path $env:RUNNER_TEMP "setup-stderr.txt"
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = ""
+            if (Test-Path $outFile) { $text += Get-Content $outFile -Raw }
+            if (Test-Path $errFile) { $text += Get-Content $errFile -Raw }
+            return @{ Code = $p.ExitCode; Text = $text }
+          }
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-update-test"
+          $src = Join-Path $root "src"
+          New-Item -ItemType Directory -Force $src | Out-Null
+          Set-Content (Join-Path $src "hello.txt") "v1" -NoNewline
+          Set-Content (Join-Path $src "keep.txt") "keep" -NoNewline
+          Set-Content (Join-Path $src "old.txt") "old" -NoNewline
+          $config = Join-Path $root "installer.toml"
+          @"
+          [app]
+          name = "Update Test"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "com.example.update-test"
+          main_exe = "hello.txt"
+          [[files]]
+          source = "src/hello.txt"
+          dest = "hello.txt"
+          [[files]]
+          source = "src/keep.txt"
+          dest = "keep.txt"
+          [[files]]
+          source = "src/old.txt"
+          dest = "old.txt"
+          [update]
+          feed_url = "https://example.com/feed.json"
+          channel = "stable"
+          "@ | Set-Content $config
+          $setup = Join-Path $root "UpdateSetup.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup
+          if ($LASTEXITCODE -ne 0) { throw "更新测试包打包失败" }
+          $dir = Join-Path $root "install"
+          $r = Run-Setup $setup @("/silent", "`"/dir=$dir`"")
+          if ($r.Code -ne 0) { throw "旧版静默安装失败，退出码 $($r.Code): $($r.Text)" }
+          # 发布 1.1.0：hello 改、keep 不变、new 新增、old 删除。
+          Set-Content (Join-Path $src "hello.txt") "v2 changed" -NoNewline
+          Set-Content (Join-Path $src "new.txt") "brand new" -NoNewline
+          (Get-Content $config -Raw).Replace('version = "1.0.0"', 'version = "1.1.0"').Replace('src/old.txt', 'src/new.txt').Replace('dest = "old.txt"', 'dest = "new.txt"') | Set-Content $config
+          $feedDir = Join-Path $root "feed"
+          .\target\release\dropkit.exe feed $config --out (Join-Path $feedDir "feed.json") --base-url files --copy-to (Join-Path $feedDir "files")
+          if ($LASTEXITCODE -ne 0) { throw "dropkit feed 失败" }
+          $feed = Join-Path $feedDir "feed.json"
+          $r = Run-Setup $setup @("/check-update", "`"/dir=$dir`"", "`"/feed=$feed`"")
+          Write-Host $r.Text
+          if ($r.Code -ne 0) { throw "/check-update 退出码应为 0，实际 $($r.Code)" }
+          if ($r.Text -notmatch "update available: 1\.0\.0 -> 1\.1\.0") { throw "/check-update 未报新版" }
+          $log = Join-Path $root "update.log"
+          $r = Run-Setup $setup @("/update", "/silent", "`"/dir=$dir`"", "`"/feed=$feed`"", "`"/log=$log`"")
+          if ($r.Code -ne 0) { Get-Content $log | Write-Host; throw "/update 失败，退出码 $($r.Code)" }
+          $logText = Get-Content $log -Raw
+          Write-Host $logText
+          if ($logText -notmatch "downloaded hello\.txt") { throw "未下载改动文件 hello.txt" }
+          if ($logText -notmatch "downloaded new\.txt") { throw "未下载新增文件 new.txt" }
+          if ($logText -match "downloaded keep\.txt") { throw "未改动文件 keep.txt 不应下载" }
+          if ((Get-Content (Join-Path $dir "hello.txt") -Raw) -ne "v2 changed") { throw "hello.txt 未更新" }
+          if (-not (Test-Path (Join-Path $dir "new.txt"))) { throw "new.txt 未新增" }
+          if (Test-Path (Join-Path $dir "old.txt")) { throw "old.txt 未删除" }
+          $state = Get-Content (Join-Path $dir ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.1.0") { throw "state.json 版本应为 1.1.0，实际 $($state.version)" }
+          $reg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.update-test"
+          if ($reg.DisplayVersion -ne "1.1.0") { throw "卸载登记 DisplayVersion 应为 1.1.0，实际 $($reg.DisplayVersion)" }
+          Write-Host "增量升级 OK：只下改动、删旧文件、state 与卸载登记同步 1.1.0"
+          # 坏哈希 1.2.0：中止且安装原样不动，退出码 4。
+          (Get-Content $config -Raw).Replace('version = "1.1.0"', 'version = "1.2.0"') | Set-Content $config
+          .\target\release\dropkit.exe feed $config --out $feed --base-url files --copy-to (Join-Path $feedDir "files")
+          Set-Content (Join-Path $feedDir "files\hello.txt") "tampered!" -NoNewline
+          $r = Run-Setup $setup @("/update", "/silent", "`"/dir=$dir`"", "`"/feed=$feed`"", "`"/log=$log`"")
+          if ($r.Code -ne 4) { Get-Content $log | Write-Host; throw "坏哈希 /update 退出码应为 4，实际 $($r.Code)" }
+          if ((Get-Content (Join-Path $dir "hello.txt") -Raw) -ne "v2 changed") { throw "坏哈希后 hello.txt 被改动" }
+          $state = Get-Content (Join-Path $dir ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.1.0") { throw "坏哈希后 state 版本应保持 1.1.0" }
+          Write-Host "坏哈希回滚 OK：退出码 4，文件与版本未动"
+          $r = Run-Setup (Join-Path $dir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "更新后卸载失败，退出码 $($r.Code)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir) { throw "更新后卸载文件夹残留" }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.update-test") {
+            throw "更新后卸载注册表残留"
+          }
+          Write-Host "增量更新全流程 OK"
+
+      - name: 依赖检测与补装（已有组合、缺失 prompt/warn、本地源补装、坏哈希不运行）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run-Setup2([string]$Exe, [string[]]$SetupArgs) {
+            $outFile = Join-Path $env:RUNNER_TEMP "dep-stdout.txt"
+            $errFile = Join-Path $env:RUNNER_TEMP "dep-stderr.txt"
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = ""
+            if (Test-Path $outFile) { $text += Get-Content $outFile -Raw }
+            if (Test-Path $errFile) { $text += Get-Content $errFile -Raw }
+            return @{ Code = $p.ExitCode; Text = $text }
+          }
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-dep-test"
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Set-Content (Join-Path $root "app.txt") "app" -NoNewline
+          function Build-DepPackage([string]$Name, [string]$Id, [string]$Deps) {
+            $config = Join-Path $root "$Name.toml"
+            @"
+          [app]
+          name = "$Name"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "$Id"
+          main_exe = "app.txt"
+          [[files]]
+          source = "app.txt"
+          dest = "app.txt"
+          $Deps
+          "@ | Set-Content $config
+            $setup = Join-Path $root "$Name.exe"
+            .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "$Name 打包失败" }
+            return $setup
+          }
+          # 已有组合：WAR 2.7（前面步骤已装）、.NET、WebView2、VC++ 均应检测通过。
+          $setup = Build-DepPackage "DepPresent" "com.example.dep-present" @"
+          [[dependencies]]
+          id = "windows-app-runtime"
+          name = "Windows App Runtime"
+          kind = "windows-app-runtime"
+          min_version = "2.7"
+          action = "prompt"
+          [[dependencies]]
+          id = "dotnet"
+          name = ".NET Runtime"
+          kind = "dotnet"
+          min_version = "8.0"
+          action = "prompt"
+          [[dependencies]]
+          id = "webview2"
+          name = "Microsoft Edge WebView2 Runtime"
+          kind = "webview2"
+          action = "prompt"
+          [[dependencies]]
+          id = "vcredist"
+          name = "Microsoft Visual C++ Redistributable"
+          kind = "vcredist"
+          min_version = "14.0"
+          action = "prompt"
+          "@
+          $dir = Join-Path $root "present-install"
+          $log = Join-Path $root "present.log"
+          $r = Run-Setup2 $setup @("/silent", "`"/dir=$dir`"", "`"/log=$log`"")
+          Get-Content $log | Write-Host
+          if ($r.Code -ne 0) { throw "已有依赖组合安装应成功，退出码 $($r.Code)" }
+          foreach ($name in @("Windows App Runtime", ".NET Runtime", "WebView2", "Visual C++")) {
+            if ((Get-Content $log -Raw) -notmatch [regex]::Escape($name)) { throw "日志未提依赖 $name" }
+          }
+          $r = Run-Setup2 (Join-Path $dir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "依赖组合卸载失败" }
+          Write-Host "已有依赖真检测 OK"
+          # 缺失 + prompt：退出码 7，不装。
+          $setup = Build-DepPackage "DepMissing" "com.example.dep-missing" @"
+          [[dependencies]]
+          id = "no-such-runtime"
+          name = "No Such Runtime"
+          kind = "custom"
+          registry_key = 'HKLM\SOFTWARE\DropKitNoSuchRuntime'
+          action = "prompt"
+          "@
+          $dir = Join-Path $root "missing-install"
+          $r = Run-Setup2 $setup @("/silent", "`"/dir=$dir`"", "`"/log=$(Join-Path $root 'missing.log')`"")
+          if ($r.Code -ne 7) { throw "缺失依赖 prompt 退出码应为 7，实际 $($r.Code)" }
+          if (Test-Path (Join-Path $dir "app.txt")) { throw "缺失依赖时不应安装文件" }
+          Write-Host "缺失依赖 prompt OK：退出码 7，未安装"
+          # 缺失 + warn：警告后装完。
+          $setup = Build-DepPackage "DepWarn" "com.example.dep-warn" @"
+          [[dependencies]]
+          id = "no-such-runtime"
+          name = "No Such Runtime"
+          kind = "custom"
+          registry_key = 'HKLM\SOFTWARE\DropKitNoSuchRuntime'
+          action = "warn"
+          "@
+          $dir = Join-Path $root "warn-install"
+          $r = Run-Setup2 $setup @("/silent", "`"/dir=$dir`"")
+          if ($r.Code -ne 0) { throw "缺失依赖 warn 应装完，退出码 $($r.Code)" }
+          $r = Run-Setup2 (Join-Path $dir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "warn 卸载失败" }
+          Write-Host "缺失依赖 warn OK"
+          # 本地源补装：mock .cmd 写标记文件，验下载+哈希+执行+复检链路。
+          $marker = Join-Path $root "mock-installed.txt"
+          $mock = Join-Path $root "mock-setup.cmd"
+          Set-Content $mock "@echo off`r`necho installed> `"$marker`"`r`nexit /b 0"
+          $sha = (Get-FileHash $mock -Algorithm SHA256).Hash.ToLower()
+          $mockToml = $mock.Replace("\", "/")
+          $markerToml = $marker.Replace("\", "/")
+          $setup = Build-DepPackage "DepInstall" "com.example.dep-install" @"
+          [[dependencies]]
+          id = "mock-runtime"
+          name = "Mock Runtime"
+          kind = "custom"
+          file_path = "$markerToml"
+          action = "install"
+          url = "$mockToml"
+          sha256 = "$sha"
+          "@
+          $dir = Join-Path $root "install-install"
+          $log = Join-Path $root "install.log"
+          $r = Run-Setup2 $setup @("/silent", "`"/dir=$dir`"", "`"/log=$log`"")
+          Get-Content $log | Write-Host
+          if ($r.Code -ne 0) { throw "本地源补装应成功，退出码 $($r.Code)" }
+          if (-not (Test-Path $marker)) { throw "mock 依赖安装包未运行（标记文件缺失）" }
+          if ((Get-Content $log -Raw) -notmatch "sha256 verified") { throw "补装日志未验哈希" }
+          $r = Run-Setup2 (Join-Path $dir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "补装后卸载失败" }
+          Write-Host "本地源补装 OK：下载、验哈希、执行、复检"
+          # 坏哈希：不运行 mock，退出码 7。
+          Remove-Item $marker -Force
+          $badSha = "0" * 64
+          $setup = Build-DepPackage "DepBadHash" "com.example.dep-bad-hash" @"
+          [[dependencies]]
+          id = "mock-runtime"
+          name = "Mock Runtime"
+          kind = "custom"
+          file_path = "$markerToml"
+          action = "install"
+          url = "$mockToml"
+          sha256 = "$badSha"
+          "@
+          $dir = Join-Path $root "badhash-install"
+          $r = Run-Setup2 $setup @("/silent", "`"/dir=$dir`"")
+          if ($r.Code -ne 7) { throw "坏哈希补装退出码应为 7，实际 $($r.Code)" }
+          if (Test-Path $marker) { throw "坏哈希时 mock 不应运行" }
+          if (Test-Path (Join-Path $dir "app.txt")) { throw "坏哈希时不应安装文件" }
+          Write-Host "坏哈希不运行 OK"
+
+      - name: 签名（自签证书签包后仍可安装卸载）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "找不到 signtool.exe（Windows SDK）" }
+          Write-Host "signtool: $($signtool.FullName)"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject "CN=DropKit CI Test" -CertStoreLocation "Cert:\CurrentUser\My" `
+            -KeyExportPolicy Exportable
+          try {
+            $signed = Join-Path $env:RUNNER_TEMP "HelloSetup-signed.exe"
+            .\target\release\dropkit.exe build examples\hello-app\installer.toml `
+              --stub target\release\dropkit-stub.exe --out $signed `
+              --signtool $signtool.FullName --cert-thumbprint $cert.Thumbprint
+            if ($LASTEXITCODE -ne 0) { throw "签名打包失败，退出码 $LASTEXITCODE" }
+            $inspect = .\target\release\dropkit.exe inspect $signed | Out-String
+            Write-Host $inspect
+            if ($inspect -notmatch "signed: yes") { throw "inspect 未报已签名" }
+            $sig = Get-AuthenticodeSignature $signed
+            Write-Host "签名状态: $($sig.Status)，签名者: $($sig.SignerCertificate.Subject)"
+            if (-not $sig.SignerCertificate) { throw "Get-AuthenticodeSignature 无签名者" }
+            if ($sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "签名者指纹不一致" }
+            # 自签证书不受信任是预期；要验的是签名后包仍能装卸。
+            $dir = Join-Path $env:RUNNER_TEMP "HelloAppSigned"
+            $p = Start-Process $signed -Wait -PassThru -ArgumentList @("/silent", "`"/dir=$dir`"")
+            if ($p.ExitCode -ne 0) { throw "签名包静默安装失败，退出码 $($p.ExitCode)" }
+            if (-not (Test-Path (Join-Path $dir "hello.txt"))) { throw "签名包安装文件缺失" }
+            $p = Start-Process (Join-Path $dir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+            if ($p.ExitCode -ne 0) { throw "签名包卸载失败，退出码 $($p.ExitCode)" }
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $dir) { throw "签名包卸载后文件夹残留" }
+            # dropkit sign 补签未签名包。
+            $resign = Join-Path $env:RUNNER_TEMP "HelloSetup-resign.exe"
+            Copy-Item $env:SETUP_EXE $resign
+            .\target\release\dropkit.exe sign $resign --signtool $signtool.FullName --cert-thumbprint $cert.Thumbprint
+            if ($LASTEXITCODE -ne 0) { throw "dropkit sign 补签失败" }
+            $inspect = .\target\release\dropkit.exe inspect $resign | Out-String
+            if ($inspect -notmatch "signed: yes") { throw "补签后 inspect 未报已签名" }
+            Write-Host "签名兼容 OK：签包、inspect、安装、卸载、补签"
+          } finally {
+            Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
+          }
+
       - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
         if: always()
         run: |

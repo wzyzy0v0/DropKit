@@ -88,6 +88,12 @@ pub struct InstalledState {
     pub install_dir: PathBuf,
     /// Files relative to install_dir ('/' separated).
     pub files: Vec<String>,
+    /// sha256 of each installed file, keyed by the same relative
+    /// path. Incremental updates compare the feed against this map
+    /// and download only changed files. Absent in state files from
+    /// older versions (the updater then hashes the files on disk).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_hashes: std::collections::BTreeMap<String, String>,
     /// Absolute shortcut paths created outside the install dir.
     pub shortcuts: Vec<PathBuf>,
     /// Registry keys created (HKLM-relative on Windows).

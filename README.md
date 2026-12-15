@@ -51,7 +51,7 @@
 - 安装器本体（stub）约 0.87 MiB，应用数据附加在文件尾部。带 WinUI
   界面的示例安装包约 2.6 MiB：前端发布目录约 5.4 MiB（投影程序集
   发布时裁剪），压缩后随包分发。
-- `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`）。
+- `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`），`feed` 生成更新清单，`sign` 给已打好的包补签。
 - 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，填应用信息与选项，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
 
 <p align="center"><img src="docs/screenshot-builder.png" width="840" alt="图形打包器"></p>
@@ -71,14 +71,14 @@
 - 支持覆盖升级；降级默认拒绝，加 `/allow-downgrade` 后放行。
 - 卸载删除程序文件、快捷方式、注册表项与安装文件夹，开着文件夹卸载也能清理干净；勾选保留时仅删除程序文件，用户文件保留。
 - 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。
+- 依赖项安装前真检测：Windows App Runtime、.NET、WebView2、VC++ 运行库与自定义注册表/文件规则；缺失时可下载补装（验 SHA-256 后静默运行）、停下报错或警告继续，配置 `[[dependencies]]`。
+- 增量更新：`dropkit feed` 生成更新清单并与文件一起发布，已安装应用 `/check-update` 查新版、`/update` 只下载改动文件（逐文件验 SHA-256），事务应用、失败回滚，卸载登记版本同步。
+- 代码签名：打包后调用外部 signtool 给整个安装包做 Authenticode 签名（证书自备，配置 `[signing]` 或打包参数/环境变量），签名包安装卸载与未签名一致。
 
 ### 还没做的（规划中）
 
 - 仅支持系统目录安装与管理员提权，不支持当前用户免提权安装；系统要求 Windows 10 1809 及以上、x64。
-- 依赖项检测接口已预留，自动下载安装依赖尚未实现。
-- 安装包还不能做 Authenticode 代码签名，原因见 [docs/包格式.md](docs/包格式.md)。
-- 自动更新尚未实现，更新 feed 接口已预留。
-- 配置里声明自定义向导页尚未实现。
+- 图形向导不主动弹更新提示，更新走 `/check-update`、`/update` 参数；大文件按整文件下载，chunk 级 delta 未做。
 
 ## 从源码构建
 
@@ -120,6 +120,9 @@ dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-cont
 | `/components=a,b` | 只装列出的组件（必填组件始终会装） |
 | `/uninstall` | 卸载；加 `/silent` 为静默卸载，不加进卸载向导 |
 | `/allow-downgrade` | 允许降级安装，默认拒绝 |
+| `/check-update` | 查更新 feed 并报告，不改动、不提权 |
+| `/update` | 下载并应用最新增量更新 |
+| `/feed=URL_OR_PATH` | 指定更新 feed 来源，覆盖配置 |
 | `/help` | 显示参数说明 |
 
 退出码：0 成功，1 通用失败，2 参数或配置错误，3 提权失败，4 安装包数据损坏，5 安装或卸载失败已回滚，6 降级被拒绝，7 依赖不满足，3010 成功但需要重启。

@@ -60,6 +60,15 @@ pub trait Platform: Send + Sync {
     fn windows_app_runtime_present(&self, _version: &str) -> bool {
         false
     }
+    /// Probe one declared dependency on this machine. The default
+    /// cannot tell (`Unknown`, never blocks); Windows implements
+    /// real registry/framework-package/file detection.
+    fn probe_dependency(
+        &self,
+        _dependency: &crate::config::Dependency,
+    ) -> crate::dependencies::DependencyStatus {
+        crate::dependencies::DependencyStatus::Unknown
+    }
     /// Lock down DLL search paths before loading anything (Windows).
     fn harden_dll_search(&self);
     fn program_files_dir(&self) -> PathBuf;

@@ -42,10 +42,13 @@ pub struct InstallerSpec {
     /// by docs/前端协议.md; missing keys fall back to built-in text.
     #[serde(default)]
     pub strings: BTreeMap<String, BTreeMap<String, String>>,
-    /// `[update]` feed reservation (Phase 4). Parsed and validated now,
-    /// not acted on yet.
+    /// `[update]` incremental-update feed.
     #[serde(default)]
     pub update: Option<UpdateConfig>,
+    /// `[signing]` pack-time Authenticode signing. Used by the
+    /// packaging CLI only; stripped from the package manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningConfig>,
     /// `[extensions]` free-form namespace for future/third-party fields.
     /// Unlike the rest of the schema (unknown fields are errors, to catch
     /// typos), anything under `[extensions]` is accepted and carried
@@ -61,18 +64,58 @@ fn default_schema_version() -> u32 {
     1
 }
 
-/// `[update]` section: reserved for the Phase 4 update feed. Nothing
-/// downloads or checks anything yet; the fields exist so configs can
-/// start carrying them and the schema does not change later.
+/// `[update]` section: incremental updates from a JSON feed
+/// (see engine::update). The installed setup checks/applies updates
+/// with `/check-update` and `/update`; `/feed=` overrides the source.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateConfig {
-    /// HTTPS URL of the update feed manifest (see engine::update).
+    /// Master switch. `false` disables update checks entirely.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Feed manifest location: an `https://` URL, a `file://` URL or
+    /// a local path (local sources exist for testing/offline media;
+    /// plain `http://` is rejected).
     #[serde(default)]
     pub feed_url: Option<String>,
     /// Release channel, e.g. "stable" (default) or "beta".
     #[serde(default)]
     pub channel: Option<String>,
+}
+
+impl UpdateConfig {
+    pub fn channel(&self) -> &str {
+        self.channel.as_deref().unwrap_or("stable")
+    }
+}
+
+/// `[signing]` section: pack-time Authenticode signing via an
+/// external signtool. No certificate is bundled and nothing is
+/// signed unless a certificate is configured here, on the pack CLI
+/// or through the environment (see docs/包格式.md). The section is
+/// stripped from the package manifest at build time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SigningConfig {
+    /// Sign after packaging. Defaults to true when a certificate
+    /// (thumbprint or file) is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Path to signtool.exe. Default: `signtool.exe` on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signtool: Option<String>,
+    /// SHA-1 thumbprint of a code-signing certificate in the
+    /// current user's certificate store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_thumbprint: Option<String>,
+    /// Path to a `.pfx` certificate file (relative to the config
+    /// file). Its password comes from the `DROPKIT_CERT_PASSWORD`
+    /// environment variable, never from the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<String>,
+    /// RFC 3161 timestamp server URL (`https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_url: Option<String>,
 }
 
 /// Default minimum time the GUI progress page stays up (ms). Small
@@ -312,18 +355,128 @@ pub struct Autostart {
     pub args: Option<String>,
 }
 
-/// Phase 1: schema only. Detection/download lands in Phase 5.
+/// One `[[dependencies]]` entry: a runtime the application needs.
+/// Detected before install; when missing, `action` decides whether
+/// the installer downloads and silently installs it (`install`),
+/// stops with exit code 7 and a message (`prompt`), or logs a
+/// warning and continues (`warn`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
     pub id: String,
     pub name: String,
+    /// What to detect. Absent means `custom`, unless `id` is a
+    /// known alias (`webview2`, `dotnet`, `windows-app-runtime`,
+    /// `vcredist`).
+    #[serde(default)]
+    pub kind: DependencyKind,
+    /// Minimum acceptable version, dotted numeric (e.g. `2.7`,
+    /// `10.0`, `14.40`). Absent means any installed version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    /// Missing-dependency action. Default: `install` when both
+    /// `url` and `sha256` are configured, otherwise `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DependencyAction>,
+    /// Required dependencies block the install when unmet;
+    /// optional ones only warn. Default true.
+    #[serde(default = "default_true")]
+    pub required: bool,
+    /// Download source for the dependency installer: `https://`
+    /// URL, `file://` URL or local path. Plain `http://` is
+    /// rejected.
     #[serde(default)]
     pub url: Option<String>,
+    /// Silent-install arguments for the dependency installer.
     #[serde(default)]
     pub silent_args: Option<String>,
+    /// sha256 of the dependency installer, verified before it is
+    /// run. Required for `action = "install"`.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// .NET shared framework name for `kind = "dotnet"`, e.g.
+    /// `Microsoft.WindowsDesktop.App`. Default
+    /// `Microsoft.NETCore.App`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
+    /// `custom` detection: registry key, optionally prefixed with
+    /// `HKLM\\` or `HKCU\\` (default HKLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_key: Option<String>,
+    /// `custom` detection: value name under `registry_key`
+    /// (default: the key's default value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_value_name: Option<String>,
+    /// `custom` detection: substring the registry value must
+    /// contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_value_contains: Option<String>,
+    /// `custom` detection: file that must exist. `%VAR%` and
+    /// `{ProgramFiles}` are expanded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DependencyKind {
+    WindowsAppRuntime,
+    Dotnet,
+    Webview2,
+    Vcredist,
+    #[default]
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencyAction {
+    /// Stop before touching the disk, exit code 7, naming the
+    /// missing dependency.
+    Prompt,
+    /// Download (hash-verified) and silently install it, then
+    /// detect again.
+    Install,
+    /// Log a warning and install anyway.
+    Warn,
+}
+
+impl Dependency {
+    /// Declared kind, or the kind inferred from a known `id` alias.
+    pub fn effective_kind(&self) -> DependencyKind {
+        if self.kind != DependencyKind::Custom {
+            return self.kind;
+        }
+        match self.id.to_ascii_lowercase().as_str() {
+            "webview2" | "edge-webview2" => DependencyKind::Webview2,
+            "dotnet" | ".net" | "net-runtime" => DependencyKind::Dotnet,
+            "windows-app-runtime" | "windowsappsdk" | "winapp-runtime" => {
+                DependencyKind::WindowsAppRuntime
+            }
+            "vcredist" | "vc-redist" | "vcruntime" | "visual-cpp" => DependencyKind::Vcredist,
+            _ => DependencyKind::Custom,
+        }
+    }
+
+    pub fn effective_action(&self) -> DependencyAction {
+        self.action
+            .unwrap_or(if self.url.is_some() && self.sha256.is_some() {
+                DependencyAction::Install
+            } else {
+                DependencyAction::Prompt
+            })
+    }
+}
+
+/// A download/feed source is acceptable when it is HTTPS, a
+/// `file://` URL or a plain local path. Plain HTTP is rejected so
+/// updates and dependency installers are never fetched in clear.
+pub fn is_valid_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("file://") {
+        return source.len() > lower.find("://").unwrap() + 3;
+    }
+    !source.contains("://") && !source.trim().is_empty()
 }
 
 impl InstallerSpec {
@@ -409,13 +562,42 @@ impl InstallerSpec {
         }
         if let Some(update) = &self.update {
             if let Some(url) = &update.feed_url {
-                if !url.starts_with("https://") {
-                    errs.push("update.feed_url must be an https:// URL".into());
+                if !is_valid_source(url) {
+                    errs.push(
+                        "update.feed_url must be an https:// URL, a file:// URL or a local path"
+                            .into(),
+                    );
                 }
             }
             if let Some(channel) = &update.channel {
                 if !is_slug(channel) {
                     errs.push(format!("update.channel '{channel}' must be a slug"));
+                }
+            }
+        }
+        if let Some(signing) = &self.signing {
+            if let Some(thumb) = &signing.cert_thumbprint {
+                let hex: String = thumb.chars().filter(|c| !c.is_whitespace()).collect();
+                if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    errs.push(
+                        "signing.cert_thumbprint must be a 40-character hex SHA-1 thumbprint"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(url) = &signing.timestamp_url {
+                if !url.starts_with("https://") {
+                    errs.push("signing.timestamp_url must be an https:// URL".into());
+                }
+            }
+            for (field, value) in [
+                ("signing.signtool", &signing.signtool),
+                ("signing.cert_file", &signing.cert_file),
+            ] {
+                if let Some(value) = value {
+                    if value.trim().is_empty() {
+                        errs.push(format!("{field} must not be empty"));
+                    }
                 }
             }
         }
@@ -587,13 +769,66 @@ impl InstallerSpec {
                 }
             }
         }
+        let mut dependency_ids = HashSet::new();
         for d in &self.dependencies {
             if !is_slug(&d.id) {
                 errs.push(format!("dependency id '{}' must be a slug", d.id));
             }
+            if !dependency_ids.insert(d.id.clone()) {
+                errs.push(format!("duplicate dependency id '{}'", d.id));
+            }
+            if d.name.trim().is_empty() {
+                errs.push(format!("dependency '{}' name must not be empty", d.id));
+            }
+            if let Some(min) = &d.min_version {
+                if parse_version(min).is_none() {
+                    errs.push(format!(
+                        "dependency '{}' min_version '{min}' is not a dotted numeric version",
+                        d.id
+                    ));
+                }
+            }
+            if let Some(url) = &d.url {
+                if !is_valid_source(url) {
+                    errs.push(format!(
+                        "dependency '{}' url must be an https:// URL, a file:// URL or a local path",
+                        d.id
+                    ));
+                }
+            }
             if let Some(sha) = &d.sha256 {
                 if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
                     errs.push(format!("dependency '{}' sha256 must be 64 hex chars", d.id));
+                }
+            }
+            if d.effective_action() == DependencyAction::Install
+                && (d.url.is_none() || d.sha256.is_none())
+            {
+                errs.push(format!(
+                    "dependency '{}' action=install requires both url and sha256 (the installer is hash-verified before it runs)",
+                    d.id
+                ));
+            }
+            if let Some(framework) = &d.framework {
+                if framework.trim().is_empty()
+                    || !framework
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                {
+                    errs.push(format!(
+                        "dependency '{}' framework '{framework}' is not a framework name",
+                        d.id
+                    ));
+                }
+            }
+            for (field, value) in [
+                ("registry_key", &d.registry_key),
+                ("file_path", &d.file_path),
+            ] {
+                if let Some(value) = value {
+                    if value.trim().is_empty() {
+                        errs.push(format!("dependency '{}' {field} must not be empty", d.id));
+                    }
                 }
             }
         }
@@ -1038,6 +1273,44 @@ source = "app/hello.txt"
         ))
         .is_err());
         assert!(InstallerSpec::from_toml(&format!("{GOOD}\n[update]\ntypo = 1\n")).is_err());
+        // Local feed sources are allowed for testing/offline media.
+        let spec = InstallerSpec::from_toml(&format!(
+            "{GOOD}\n[update]\nfeed_url = \"file:///tmp/feed.json\"\nenabled = false\n"
+        ))
+        .unwrap();
+        assert!(!spec.update.unwrap().enabled);
+    }
+
+    #[test]
+    fn dependencies_and_signing_parse_and_validate() {
+        let cfg = format!(
+            "{GOOD}\n[[dependencies]]\nid = \"webview2\"\nname = \"WebView2\"\nkind = \"webview2\"\nmin_version = \"120.0\"\naction = \"install\"\nurl = \"https://example.com/setup.exe\"\nsha256 = \"{}\"\n[signing]\ncert_thumbprint = \"{}\"\ntimestamp_url = \"https://timestamp.example.com\"\n",
+            "a".repeat(64),
+            "b".repeat(40)
+        );
+        let spec = InstallerSpec::from_toml(&cfg).unwrap();
+        assert_eq!(
+            spec.dependencies[0].effective_kind(),
+            DependencyKind::Webview2
+        );
+        assert_eq!(
+            spec.dependencies[0].effective_action(),
+            DependencyAction::Install
+        );
+        assert!(spec.signing.is_some());
+        // install action without sha256, http url, bad thumbprint.
+        assert!(InstallerSpec::from_toml(&format!(
+            "{GOOD}\n[[dependencies]]\nid = \"x\"\nname = \"X\"\naction = \"install\"\nurl = \"https://example.com/s.exe\"\n"
+        ))
+        .is_err());
+        assert!(InstallerSpec::from_toml(&format!(
+            "{GOOD}\n[[dependencies]]\nid = \"x\"\nname = \"X\"\nurl = \"http://example.com/s.exe\"\n"
+        ))
+        .is_err());
+        assert!(InstallerSpec::from_toml(&format!(
+            "{GOOD}\n[signing]\ncert_thumbprint = \"xyz\"\n"
+        ))
+        .is_err());
     }
 
     #[test]

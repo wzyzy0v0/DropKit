@@ -15,6 +15,12 @@ pub struct InstallerArgs {
     pub components: Option<Vec<String>>,
     pub uninstall: bool,
     pub allow_downgrade: bool,
+    /// Check the update feed and report; read-only, no elevation.
+    pub check_update: bool,
+    /// Download and apply the newest feed release incrementally.
+    pub update: bool,
+    /// Update feed source override (https://, file:// or local path).
+    pub feed: Option<String>,
     /// Internal: set on the elevated relaunch to prevent elevation loops.
     pub elevated: bool,
     /// Internal: elevated worker mode driven by the GUI coordinator over
@@ -53,6 +59,9 @@ Usage: setup.exe [options]
   /components=a,b    install only these components (plus required ones)
   /uninstall         uninstall instead of install
   /allow-downgrade   allow installing an older version over a newer one
+  /check-update      check the update feed and report (no changes)
+  /update            download and apply the newest update
+  /feed=URL_OR_PATH  update feed source (overrides [update] feed_url)
   /help              show this help
   /worker /pipe=NAME /token=HEX
                      internal: elevated worker for the graphical wizard,
@@ -100,6 +109,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
             }
             "uninstall" => out.uninstall = true,
             "allow-downgrade" => out.allow_downgrade = true,
+            "check-update" => out.check_update = true,
+            "update" => out.update = true,
+            "feed" => out.feed = Some(need_value(&key, &value)?),
             "elevated" => out.elevated = true,
             "worker" => out.worker = true,
             "pipe" => out.pipe = Some(need_value(&key, &value)?),
@@ -156,6 +168,20 @@ mod tests {
         assert_eq!(args.pipe.as_deref(), Some(r"\\.\pipe\dropkit-1-ab-worker"));
         assert_eq!(args.token.as_deref(), Some("deadbeef"));
         assert!(parse_args(["/pipe".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_update_args() {
+        let args = parse_args([
+            "/update".into(),
+            "/silent".into(),
+            "/feed=https://example.com/feed.json".into(),
+        ])
+        .unwrap();
+        assert!(args.update && args.silent);
+        assert_eq!(args.feed.as_deref(), Some("https://example.com/feed.json"));
+        assert!(parse_args(["/check-update".into()]).unwrap().check_update);
+        assert!(parse_args(["/feed".into()]).is_err());
     }
 
     #[test]

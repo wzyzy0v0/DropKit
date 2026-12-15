@@ -43,8 +43,9 @@ use std::process::ExitCode as ProcExit;
 #[cfg(windows)]
 use engine::InstalledState;
 use engine::{
-    default_platform, install, parse_args, run_cleanup, uninstall, Error, ExitCode, InstallOptions,
-    InstallerArgs, Package, Platform, UiMode, HELP,
+    apply_update, check_update, default_platform, install, parse_args, resolve_install_dir,
+    run_cleanup, uninstall, Error, ExitCode, InstallOptions, InstallerArgs, Package, Platform,
+    UiMode, HELP,
 };
 
 /// Attach to the parent process console for CLI output. No-op when
@@ -109,7 +110,7 @@ fn main() -> ProcExit {
     // Running as uninstall.exe (the copy placed in the install dir)
     // implies uninstall mode, matching user expectations. The worker
     // copy is never named uninstall.exe, but guard anyway.
-    if !args.uninstall && !args.worker {
+    if !args.uninstall && !args.worker && !args.update && !args.check_update {
         if let Ok(exe) = std::env::current_exe() {
             if exe.file_stem().map(|s| s == "uninstall").unwrap_or(false) {
                 args.uninstall = true;
@@ -138,7 +139,17 @@ fn main() -> ProcExit {
         return run_worker_mode(&args, platform.as_ref());
     }
 
-    if !args.silent {
+    if args.check_update {
+        // Read-only query: no elevation, no GUI, always prints.
+        return run_check_update(&args, platform.as_ref());
+    }
+    if (args.update && args.uninstall) || (args.check_update && args.uninstall) {
+        attach_parent_console();
+        eprintln!("invalid arguments: /update and /check-update cannot combine with /uninstall");
+        return ProcExit::from(ExitCode::InvalidArgs as u8);
+    }
+
+    if !args.silent && !args.update {
         // Graphical path candidate (install, or uninstall wizard when
         // /uninstall came from Settings / uninstall.exe double-click).
         // The manifest decides: `[ui] mode = "none"` means console.
@@ -283,6 +294,61 @@ fn relocate_gui_uninstall(args: &InstallerArgs, dir: &std::path::Path) -> Option
     Some(0)
 }
 
+/// Install directory for update modes: explicit /dir, the folder
+/// this exe lives in when it is the installed uninstall.exe, or the
+/// package's default install directory.
+fn update_install_dir(
+    args: &InstallerArgs,
+    spec: &engine::InstallerSpec,
+    platform: &dyn Platform,
+    self_exe: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(dir) = &args.dir {
+        return dir.clone();
+    }
+    if let Some(exe) = self_exe {
+        if exe.file_stem().map(|s| s == "uninstall").unwrap_or(false) {
+            if let Some(parent) = exe.parent() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    resolve_install_dir(spec, platform, None)
+}
+
+fn run_check_update(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
+    attach_parent_console();
+    let result: engine::Result<()> = (|| {
+        if args.uninstall {
+            return Err(Error::InvalidArgs(
+                "/check-update cannot combine with /uninstall".into(),
+            ));
+        }
+        let exe = std::env::current_exe().map_err(Error::from)?;
+        let package = Package::open(&exe)?;
+        let spec = &package.manifest.spec;
+        let dir = update_install_dir(args, spec, platform, Some(&exe));
+        let mut log_file: Option<std::fs::File> = None;
+        if let Some(log_path) = &args.log {
+            log_file = Some(std::fs::File::create(log_path)?);
+        }
+        let mut log = |msg: &str| {
+            println!("{msg}");
+            if let Some(f) = log_file.as_mut() {
+                let _ = writeln!(f, "{msg}");
+            }
+        };
+        check_update(spec, &dir, args.feed.as_deref(), &mut log).map(|_| ())
+    })();
+    match result {
+        Ok(()) => ProcExit::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(e.exit_code() as i32);
+        }
+    }
+}
+
 /// Phase 1 path: elevate if needed, then install/uninstall with
 /// console (or silent) logging. Behaviour and exit codes unchanged.
 fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
@@ -326,7 +392,15 @@ fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
 
     let self_exe = std::env::current_exe().ok();
     let result: engine::Result<()> = (|| {
-        if args.uninstall {
+        if args.update {
+            let exe = self_exe
+                .clone()
+                .ok_or_else(|| Error::Payload("cannot locate own executable".into()))?;
+            let package = Package::open(&exe)?;
+            let spec = &package.manifest.spec;
+            let dir = update_install_dir(args, spec, platform, self_exe.as_deref());
+            apply_update(spec, &dir, platform, args.feed.as_deref(), &mut log).map(|_| ())
+        } else if args.uninstall {
             // Uninstall needs the install dir: explicit /dir, or the
             // directory this uninstall.exe lives in.
             let dir: PathBuf = match &args.dir {

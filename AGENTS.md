@@ -73,19 +73,18 @@ cargo clippy --all-targets -- -D warnings
 | 进度/日志回调 | `engine::hooks` 的 `ProgressCallback`/`LogCallback` | 已用 |
 | 自定义安装动作 hook | `engine::hooks::InstallHook`（pre/post install/uninstall，默认空实现） | 调用点已埋，默认零行为变化 |
 | 前端协议版本+能力协商 | `engine::protocol`，hello/init 带 `capabilities` 取交集，未知能力/消息/字段忽略 | 已实现 |
-| 自定义向导页 | 协议 `custom_pages`（kind=info 先行），前端已能渲染 | 协议+渲染就绪，配置 `[[ui.pages]]` 待实现 |
+| 自定义向导页 | 协议 `custom_pages` + 配置 `[[ui.pages]]` | 已实现 |
 | 配置 schema 扩展 | `schema_version` + `[extensions]` 任意键命名空间；其余未知字段仍报错防拼写错误 | 已实现 |
-| 更新 feed | `[update]` 配置 + `engine::update` 清单类型（版本/文件/块哈希） | 仅类型与校验，待实现 |
-| 签名 | `engine::signing::Signer` + `NoopSigner` | 空实现，待挂真实现 |
-| 依赖检测 | `engine::dependencies::DependencyChecker`，默认未知不拦 | 调用点已埋，待做真检测 |
+| 更新 feed | `[update]` 配置 + `engine::update`（检查/diff/下载校验/journal 应用）+ `dropkit feed` 生成清单 | 已实现，`/check-update`、`/update`、`/feed=` 入口 |
+| 签名 | `engine::signing::Signer` + `SigntoolSigner`（外部 signtool）+ footer 按安全目录定位 | 已实现，证书自备；自签证书 CI 验证兼容 |
+| 依赖检测 | `engine::dependencies` + 平台真检测（WAR/.NET/WebView2/VC++/custom）+ 下载补装 | 已实现，`[[dependencies]]` 的 kind/min_version/action |
 | 组件依赖/条件 | `depends_on`（闭包+循环检测）、`condition`（arch/os 简单求值） | 已实现 |
 | 多语言 strings | `[strings.<lang>]` 键名定版，见 `docs/前端协议.md` | 已用 |
 | 代码嵌入 | `InstallerSpec` + `install_with_hooks` | 保持 |
 
 ## 下一步
 
-- 打包工具完善：GUI 打包器、配置 `[[ui.pages]]` 自定义页声明、版本号/图标注入规范。
-- 依赖项从接口预留变成真能检测、真能装，与签名一并后续实现。
+- 增量更新、依赖检测补装、签名已落地；后续按需再扩（chunk 级 delta 下载、向导内更新提示）。
 
 ## 已知的坑
 
@@ -94,5 +93,5 @@ cargo clippy --all-targets -- -D warnings
   任一不满足就回退 stub 内原生向导。自包含约 72MB，与小体积口径冲突，不要改自包含。
 - **提权进程里的 FolderPicker 不好用（已绕开）。** 前端进程不提权，FolderPicker
   在前端里弹是安全的；提权 worker 不碰任何界面。不要把界面挪进提权进程。
-- **Authenticode 签名与 footer 冲突，未解决。** 包的 footer 在文件最后 32 字节，签名会往文件尾部追加证书表，签完 footer 就不在末尾了，stub 按现状读不到。当前安装包不要签名，处理方向见 `docs/包格式.md`。
+- **Authenticode 签名已兼容。** stub 按 PE 安全目录定位证书表、从其起始处往前找 footer（容忍对齐填充），签名包可正常安装；打包后签名入口与证书配置见 `docs/包格式.md`。已签名的 stub 不能再拿来打包。
 - 提权后当前目录、用户配置目录等路径会变，涉及用户级路径（桌面、开始菜单）时要明确用的是公共目录还是当前用户目录；per-machine 安装默认走公共目录，写代码时别想当然。

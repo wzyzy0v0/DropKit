@@ -406,9 +406,13 @@ pub fn build_package_with_frontend(
         }
     };
 
+    // Pack-time-only settings never enter the package: the
+    // [signing] section names certificate material locations.
+    let mut manifest_spec = spec.clone();
+    manifest_spec.signing = None;
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
-        spec: spec.clone(),
+        spec: manifest_spec,
         payload_offset,
         files,
         frontend,
@@ -431,7 +435,56 @@ pub fn build_package_with_frontend(
 /// An opened package file (usually the running setup executable itself).
 pub struct Package {
     pub manifest: Manifest,
+    /// Authenticode certificate table `(offset, size)` when the
+    /// package is signed; the footer then sits before it instead
+    /// of at the file end.
+    pub authenticode: Option<(u64, u64)>,
     file: File,
+}
+
+/// Locate the 32-byte footer. Unsigned: at the file end. Signed:
+/// immediately before the certificate table, allowing the up-to-7
+/// alignment padding bytes signtool inserts, so a short backward
+/// scan from the table start. A candidate only counts when its
+/// manifest bounds end exactly at the footer position.
+fn find_footer(
+    file: &mut File,
+    total: u64,
+    authenticode: Option<(u64, u64)>,
+) -> Result<(u64, [u8; 32])> {
+    let mut candidates: Vec<u64> = Vec::new();
+    if let Some((cert_offset, _)) = authenticode {
+        if cert_offset >= FOOTER_LEN {
+            let earliest = cert_offset.saturating_sub(FOOTER_LEN + 64);
+            let mut pos = cert_offset - FOOTER_LEN;
+            loop {
+                candidates.push(pos);
+                if pos <= earliest {
+                    break;
+                }
+                pos -= 1;
+            }
+        }
+    }
+    candidates.push(total - FOOTER_LEN);
+    for pos in candidates {
+        let mut footer = [0u8; 32];
+        file.seek(SeekFrom::Start(pos))?;
+        if file.read_exact(&mut footer).is_err() {
+            continue;
+        }
+        if &footer[0..8] != MAGIC {
+            continue;
+        }
+        let manifest_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let manifest_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        if manifest_offset.checked_add(manifest_len) == Some(pos) {
+            return Ok((pos, footer));
+        }
+    }
+    Err(Error::Payload(
+        "no DropKit payload found (bad footer magic); this stub was not packaged".into(),
+    ))
 }
 
 impl Package {
@@ -444,14 +497,17 @@ impl Package {
                 "file too small to contain a DropKit payload".into(),
             ));
         }
-        file.seek(SeekFrom::Start(total - FOOTER_LEN))?;
-        let mut footer = [0u8; 32];
-        file.read_exact(&mut footer)?;
-        if &footer[0..8] != MAGIC {
-            return Err(Error::Payload(
-                "no DropKit payload found (bad footer magic); this stub was not packaged".into(),
-            ));
-        }
+        // A signed package carries its Authenticode certificate
+        // table after the footer (signtool appends it, padding to
+        // an 8-byte boundary first), so the footer is located
+        // relative to the PE security directory when present and
+        // at the file end otherwise.
+        let header_len = total.min(64 * 1024) as usize;
+        let mut header = vec![0u8; header_len];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut header)?;
+        let authenticode = crate::signing::authenticode_table(&header, total);
+        let (footer_pos, footer) = find_footer(&mut file, total, authenticode)?;
         let manifest_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
         let manifest_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
         let format_version = u32::from_le_bytes(footer[24..28].try_into().unwrap());
@@ -463,8 +519,10 @@ impl Package {
         let manifest_end = manifest_offset
             .checked_add(manifest_len)
             .ok_or_else(|| Error::Payload("manifest bounds overflow".into()))?;
-        if manifest_end > total - FOOTER_LEN {
-            return Err(Error::Payload("manifest extends past end of file".into()));
+        if manifest_end != footer_pos {
+            return Err(Error::Payload(
+                "manifest does not end where the footer starts".into(),
+            ));
         }
         file.seek(SeekFrom::Start(manifest_offset))?;
         let mut buf = vec![0u8; manifest_len as usize];
@@ -505,7 +563,11 @@ impl Package {
                 }
             }
         }
-        Ok(Package { manifest, file })
+        Ok(Package {
+            manifest,
+            authenticode,
+            file,
+        })
     }
 
     /// Read, decompress and hash-verify one payload file.
@@ -751,6 +813,43 @@ source = "a.txt"
             Err(e) => panic!("wrong error: {e}"),
             Ok(_) => panic!("should have rejected"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_package_footer_before_certificate_table() {
+        // Minimal PE32+ stub, packaged, then "signed": alignment
+        // padding + a fake certificate table appended and the PE
+        // security directory pointed at it, as signtool leaves it.
+        let dir = temp_dir("signed");
+        std::fs::write(dir.join("a.txt"), b"signed hello").unwrap();
+        let mut stub = vec![0u8; 0x400];
+        stub[0..2].copy_from_slice(b"MZ");
+        stub[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        stub[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let optional = 0x80 + 4 + 20;
+        stub[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let spec = hello_spec("");
+        let mut package = build_package(&spec, &dir, &stub, 3).unwrap();
+        // Pad to an 8-byte boundary, append the certificate table.
+        while !package.len().is_multiple_of(8) {
+            package.push(0);
+        }
+        let cert_offset = package.len() as u32;
+        let cert = vec![0xABu8; 512];
+        package.extend_from_slice(&cert);
+        let security = optional + 112 + 4 * 8;
+        package[security..security + 4].copy_from_slice(&cert_offset.to_le_bytes());
+        package[security + 4..security + 8].copy_from_slice(&(cert.len() as u32).to_le_bytes());
+        let pkg_path = dir.join("setup.exe");
+        std::fs::write(&pkg_path, &package).unwrap();
+        let mut opened = Package::open(&pkg_path).unwrap();
+        assert_eq!(
+            opened.authenticode,
+            Some((cert_offset as u64, cert.len() as u64))
+        );
+        let entry = opened.manifest.files[0].clone();
+        assert_eq!(opened.read_file(&entry).unwrap(), b"signed hello");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

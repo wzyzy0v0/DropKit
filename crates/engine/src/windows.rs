@@ -186,6 +186,10 @@ impl Platform for WindowsPlatform {
                 HKEY_CURRENT_USER,
                 r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
             ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+            ),
         ];
         for (hive, key) in KEYS {
             let key_w = wide(key);
@@ -237,6 +241,13 @@ impl Platform for WindowsPlatform {
             }
         }
         false
+    }
+
+    fn probe_dependency(
+        &self,
+        dependency: &crate::config::Dependency,
+    ) -> crate::dependencies::DependencyStatus {
+        probe_dependency(self, dependency)
     }
 
     fn harden_dll_search(&self) {
@@ -845,5 +856,407 @@ fn current_user_sid() -> Option<String> {
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text.0, len));
         let _ = LocalFree(windows::Win32::Foundation::HLOCAL(sid_text.0 as *mut _));
         Some(sid)
+    }
+}
+
+// ---- Dependency detection ----
+//
+// Real probes for [[dependencies]]: framework-package registration
+// for the Windows App Runtime, shared-framework directories and
+// the dotnet setup registry for .NET, the EdgeUpdate client key
+// for WebView2, the VC runtimes key plus System32 DLLs for the
+// Visual C++ redistributable, and registry/file rules for custom
+// dependencies. A custom dependency without a detection rule is
+// Unknown and never blocks the install.
+
+use crate::config::{Dependency, DependencyKind};
+use crate::dependencies::{version_at_least, DependencyStatus};
+
+fn reg_open_read(root: HKEY, subkey: &str) -> Option<HKEY> {
+    let sub_w = wide(subkey);
+    let mut handle = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut handle) };
+    if status.0 == 0 {
+        Some(handle)
+    } else {
+        None
+    }
+}
+
+fn reg_string_read(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let handle = reg_open_read(root, subkey)?;
+    let name_w = wide(name);
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if status.0 != 0 {
+        return None;
+    }
+    let units = (len as usize / 2).min(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..units])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
+fn reg_dword_read(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
+    let handle = reg_open_read(root, subkey)?;
+    let name_w = wide(name);
+    let mut value = 0u32;
+    let mut len = 4u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            None,
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if status.0 == 0 && len >= 4 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn reg_subkey_names_read(root: HKEY, subkey: &str) -> Vec<String> {
+    let Some(handle) = reg_open_read(root, subkey) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                handle,
+                index,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        if status.0 != 0 {
+            break;
+        }
+        names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        index += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    names
+}
+
+fn reg_value_names_read(root: HKEY, subkey: &str) -> Vec<String> {
+    let Some(handle) = reg_open_read(root, subkey) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumValueW(
+                handle,
+                index,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status.0 != 0 {
+            break;
+        }
+        names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        index += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    names
+}
+
+/// Registered Windows App Runtime framework package full names,
+/// from both registration stores and the WindowsApps directory.
+fn windows_app_runtime_packages() -> Vec<String> {
+    let mut names = Vec::new();
+    for (hive, key) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        ),
+    ] {
+        names.extend(reg_subkey_names_read(hive, key));
+    }
+    if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
+        for entry in entries.flatten() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names
+        .into_iter()
+        .filter(|name| {
+            name.starts_with("Microsoft.WindowsAppRuntime.")
+                && !name.starts_with("Microsoft.WindowsAppRuntime.CBS.")
+        })
+        .collect()
+}
+
+/// Version field of a framework package full name:
+/// `Microsoft.WindowsAppRuntime.2_2.7.2.0_x64__8wekyb3d8bbwe` -> `2.7.2.0`,
+/// older `Microsoft.WindowsAppRuntime.1.8_1.8.5.0_...` -> `1.8.5.0`.
+fn framework_package_version(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("Microsoft.WindowsAppRuntime.")?;
+    let (_name_part, rest) = rest.split_once('_')?;
+    let (version, _arch) = rest.split_once('_')?;
+    Some(version.to_string())
+}
+
+fn satisfied_if(found: Option<String>, dep: &Dependency, what: &str) -> DependencyStatus {
+    match (found, &dep.min_version) {
+        (Some(version), Some(min)) if !version_at_least(&version, min) => {
+            DependencyStatus::Unsatisfied {
+                reason: format!("{what} {version} is older than required {min}"),
+            }
+        }
+        (Some(_), _) => DependencyStatus::Satisfied,
+        (None, _) => DependencyStatus::Unsatisfied {
+            reason: format!("{what} is not installed"),
+        },
+    }
+}
+
+fn expand_path_template(platform: &WindowsPlatform, text: &str) -> PathBuf {
+    let mut expanded = text.replace(
+        "{ProgramFiles}",
+        &platform.program_files_dir().to_string_lossy(),
+    );
+    // %VAR% expansion against the process environment.
+    loop {
+        let Some(start) = expanded.find('%') else {
+            break;
+        };
+        let Some(end_rel) = expanded[start + 1..].find('%') else {
+            break;
+        };
+        let end = start + 1 + end_rel;
+        let name = &expanded[start + 1..end];
+        let value = std::env::var(name).unwrap_or_default();
+        expanded = format!("{}{}{}", &expanded[..start], value, &expanded[end + 1..]);
+    }
+    PathBuf::from(expanded)
+}
+
+fn probe_dependency(platform: &WindowsPlatform, dep: &Dependency) -> DependencyStatus {
+    match dep.effective_kind() {
+        DependencyKind::WindowsAppRuntime => {
+            // The Bootstrapper binds one major.minor; a package of
+            // a different minor does not satisfy a 2.7 requirement
+            // even when its version number is higher.
+            let wanted_minor = dep.min_version.as_deref().map(|min| {
+                let parts: Vec<&str> = min.split('.').collect();
+                if parts.len() >= 2 {
+                    format!("{}.{}", parts[0], parts[1])
+                } else {
+                    min.to_string()
+                }
+            });
+            let found = windows_app_runtime_packages()
+                .iter()
+                .filter_map(|name| framework_package_version(name))
+                .filter(|version| match &wanted_minor {
+                    None => true,
+                    Some(minor) => {
+                        version == minor
+                            || version
+                                .strip_prefix(minor.as_str())
+                                .map(|rest| rest.starts_with('.'))
+                                .unwrap_or(false)
+                    }
+                })
+                .max_by(|a, b| {
+                    crate::config::compare_versions(a, b).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            satisfied_if(found, dep, "Windows App Runtime")
+        }
+        DependencyKind::Dotnet => {
+            let framework = dep.framework.as_deref().unwrap_or("Microsoft.NETCore.App");
+            let mut versions: Vec<String> = Vec::new();
+            let shared = platform
+                .program_files_dir()
+                .join("dotnet")
+                .join("shared")
+                .join(framework);
+            if let Ok(entries) = std::fs::read_dir(&shared) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        versions.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            for arch in ["x64", "arm64"] {
+                let key =
+                    format!(r"SOFTWARE\dotnet\Setup\InstalledVersions\{arch}\sharedfx\{framework}");
+                versions.extend(reg_value_names_read(HKEY_LOCAL_MACHINE, &key));
+            }
+            let found = versions
+                .into_iter()
+                .filter(|v| crate::dependencies::parse_loose_version(v).is_some())
+                .max_by(|a, b| {
+                    crate::config::compare_versions(a, b).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            satisfied_if(found, dep, &format!(".NET ({framework})"))
+        }
+        DependencyKind::Webview2 => {
+            // Evergreen WebView2 runtime registers its version as
+            // `pv` under the EdgeUpdate client key (32-bit view on
+            // 64-bit Windows, per-machine or per-user).
+            const CLIENT: &str =
+                r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+            let mut found = None;
+            for (hive, key) in [
+                (
+                    HKEY_LOCAL_MACHINE,
+                    format!(r"SOFTWARE\WOW6432Node\{CLIENT}"),
+                ),
+                (HKEY_LOCAL_MACHINE, format!(r"SOFTWARE\{CLIENT}")),
+                (HKEY_CURRENT_USER, format!(r"Software\{CLIENT}")),
+            ] {
+                if let Some(pv) = reg_string_read(hive, &key, "pv") {
+                    if !pv.trim().is_empty() && pv.trim() != "0.0.0.0" {
+                        found = Some(pv.trim().to_string());
+                        break;
+                    }
+                }
+            }
+            satisfied_if(found, dep, "Microsoft Edge WebView2 Runtime")
+        }
+        DependencyKind::Vcredist => {
+            const KEY: &str = r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64";
+            let installed = reg_dword_read(HKEY_LOCAL_MACHINE, KEY, "Installed") == Some(1);
+            let version = reg_string_read(HKEY_LOCAL_MACHINE, KEY, "Version")
+                .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string());
+            let system32 = std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+            let dlls_present = system32.join("vcruntime140.dll").exists()
+                && system32.join("msvcp140.dll").exists();
+            if !installed || !dlls_present {
+                return DependencyStatus::Unsatisfied {
+                    reason: "Microsoft Visual C++ 2015-2022 Redistributable (x64) is not installed"
+                        .into(),
+                };
+            }
+            satisfied_if(
+                version.or_else(|| Some("14.0".into())),
+                dep,
+                "Microsoft Visual C++ Redistributable (x64)",
+            )
+        }
+        DependencyKind::Custom => {
+            if dep.registry_key.is_none() && dep.file_path.is_none() {
+                return DependencyStatus::Unknown;
+            }
+            if let Some(key) = &dep.registry_key {
+                let (hive, subkey) = if let Some(rest) = key
+                    .strip_prefix(r"HKCU\")
+                    .or_else(|| key.strip_prefix(r"HKEY_CURRENT_USER\"))
+                {
+                    (HKEY_CURRENT_USER, rest)
+                } else if let Some(rest) = key
+                    .strip_prefix(r"HKLM\")
+                    .or_else(|| key.strip_prefix(r"HKEY_LOCAL_MACHINE\"))
+                {
+                    (HKEY_LOCAL_MACHINE, rest)
+                } else {
+                    (HKEY_LOCAL_MACHINE, key.as_str())
+                };
+                let value_name = dep.registry_value_name.as_deref().unwrap_or("");
+                match reg_string_read(hive, subkey, value_name) {
+                    None => {
+                        // A present key with a non-string value still
+                        // counts when no content rule was declared.
+                        if dep.registry_value_contains.is_none()
+                            && dep.min_version.is_none()
+                            && reg_open_read(hive, subkey)
+                                .map(|handle| unsafe {
+                                    let _ = RegCloseKey(handle);
+                                })
+                                .is_some()
+                        {
+                            // fall through to file check
+                        } else {
+                            return DependencyStatus::Unsatisfied {
+                                reason: format!("registry value {key} [{value_name}] not found"),
+                            };
+                        }
+                    }
+                    Some(value) => {
+                        if let Some(needle) = &dep.registry_value_contains {
+                            if !value.contains(needle.as_str()) {
+                                return DependencyStatus::Unsatisfied {
+                                    reason: format!(
+                                        "registry value {key} [{value_name}] does not contain '{needle}'"
+                                    ),
+                                };
+                            }
+                        }
+                        if let Some(min) = &dep.min_version {
+                            if !version_at_least(&value, min) {
+                                return DependencyStatus::Unsatisfied {
+                                    reason: format!(
+                                        "registry value {key} [{value_name}] is '{value}', older than required {min}"
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(file_path) = &dep.file_path {
+                let path = expand_path_template(platform, file_path);
+                if !path.exists() {
+                    return DependencyStatus::Unsatisfied {
+                        reason: format!("required file {} not found", path.display()),
+                    };
+                }
+            }
+            DependencyStatus::Satisfied
+        }
     }
 }

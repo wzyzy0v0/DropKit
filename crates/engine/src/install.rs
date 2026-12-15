@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{
     compare_versions, condition_matches, AnswerValue, CustomPageKind, InstallerSpec,
 };
-use crate::dependencies::{DependencyChecker, DependencyStatus, UnknownDependencyChecker};
+use crate::dependencies::{ensure_dependencies, DependencyChecker, SystemDependencyChecker};
 use crate::error::{Error, Result};
 use crate::hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
 use crate::journal::{InstalledState, Journal, Undo};
@@ -146,14 +146,23 @@ fn selected_components(
     Ok(selected)
 }
 
-struct Txn<'a> {
-    journal: Journal,
-    platform: &'a dyn Platform,
+pub(crate) struct Txn<'a> {
+    pub(crate) journal: Journal,
+    pub(crate) platform: &'a dyn Platform,
     steps: usize,
     fail_after_steps: Option<usize>,
 }
 
 impl<'a> Txn<'a> {
+    pub(crate) fn new(journal: Journal, platform: &'a dyn Platform) -> Self {
+        Txn {
+            journal,
+            platform,
+            steps: 0,
+            fail_after_steps: None,
+        }
+    }
+
     fn step(&mut self) -> Result<()> {
         self.steps += 1;
         if self.fail_after_steps == Some(self.steps) {
@@ -165,7 +174,7 @@ impl<'a> Txn<'a> {
         Ok(())
     }
 
-    fn ensure_dir(&mut self, dir: &Path) -> Result<()> {
+    pub(crate) fn ensure_dir(&mut self, dir: &Path) -> Result<()> {
         if dir.exists() {
             return Ok(());
         }
@@ -188,7 +197,7 @@ impl<'a> Txn<'a> {
     }
 
     /// Journal-aware file write: existing files are backed up first.
-    fn write_file(&mut self, target: &Path, data: &[u8]) -> Result<()> {
+    pub(crate) fn write_file(&mut self, target: &Path, data: &[u8]) -> Result<()> {
         if let Some(parent) = target.parent() {
             self.ensure_dir(parent)?;
         }
@@ -208,7 +217,7 @@ impl<'a> Txn<'a> {
         self.step()
     }
 
-    fn remove_file(&mut self, target: &Path) -> Result<()> {
+    pub(crate) fn remove_file(&mut self, target: &Path) -> Result<()> {
         if !target.exists() {
             return Ok(());
         }
@@ -239,7 +248,7 @@ impl<'a> Txn<'a> {
         self.step()
     }
 
-    fn rollback(self) {
+    pub(crate) fn rollback(self) {
         for undo in self.journal.entries.iter().rev() {
             match undo {
                 Undo::RemovePath { path } => {
@@ -297,14 +306,15 @@ pub fn install_with_progress(
         log,
         progress,
         &NoopHook,
-        &UnknownDependencyChecker,
+        &SystemDependencyChecker { platform },
     )
 }
 
 /// Full install entry point with the reserved extension points wired:
 /// an [`InstallHook`] for custom actions and a [`DependencyChecker`]
-/// for `[[dependencies]]` detection. With [`NoopHook`] and
-/// [`UnknownDependencyChecker`] this is exactly [`install`].
+/// for `[[dependencies]]` detection. [`install`] uses real
+/// platform detection ([`SystemDependencyChecker`]); embedders may
+/// pass [`UnknownDependencyChecker`] to opt out.
 pub fn install_with_hooks(
     package: &mut Package,
     platform: &dyn Platform,
@@ -341,25 +351,7 @@ pub fn install_with_hooks(
             "app.main_exe is required when associations or protocols are declared".into(),
         ]));
     }
-    for dep in &spec.dependencies {
-        match dependency_checker.check(dep) {
-            DependencyStatus::Satisfied => {
-                log(&format!("dependency '{}' satisfied", dep.name));
-            }
-            DependencyStatus::Unsatisfied { reason } => {
-                return Err(Error::Dependency(format!(
-                    "'{}' is not satisfied: {reason}",
-                    dep.name
-                )));
-            }
-            DependencyStatus::Unknown => {
-                log(&format!(
-                    "warning: dependency '{}' declared but detection is not implemented yet",
-                    dep.name
-                ));
-            }
-        }
-    }
+    ensure_dependencies(&spec.dependencies, dependency_checker, log)?;
 
     let hook_ctx = HookContext {
         app_id: spec.app.id.clone(),
@@ -467,6 +459,8 @@ fn install_inner(
     }
 
     let mut installed_files: Vec<String> = Vec::new();
+    let mut file_hashes: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut total_size: u64 = 0;
     let entries: Vec<_> = package
         .manifest
@@ -489,6 +483,7 @@ fn install_inner(
         total_size += entry.size;
         entries_done += entry.size;
         installed_files.push(entry.path.clone());
+        file_hashes.insert(entry.path.clone(), entry.sha256.clone());
         log(&format!("installed {}", entry.path));
         let percent = match (entries_done * 80).checked_div(entries_total) {
             Some(done) => 5 + done as u8,
@@ -534,6 +529,7 @@ fn install_inner(
         let rel = format!(".dropkit/{}", icon.file.path);
         let target = install_dir.join(".dropkit").join(&icon.file.path);
         txn.write_file(&target, &data)?;
+        file_hashes.insert(rel.clone(), icon.file.sha256.clone());
         if !installed_files.contains(&rel) {
             installed_files.push(rel);
         }
@@ -686,6 +682,7 @@ fn install_inner(
         publisher: spec.app.publisher.clone(),
         install_dir: install_dir.to_path_buf(),
         files: installed_files,
+        file_hashes,
         shortcuts,
         registry_keys,
         autostart_name,
@@ -890,6 +887,7 @@ fn prune_empty_dirs(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dependencies::{DependencyStatus, UnknownDependencyChecker};
     use crate::package::build_package;
     use crate::platform::default_platform;
 

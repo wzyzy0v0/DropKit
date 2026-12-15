@@ -94,11 +94,15 @@ name = "Hello App"
 target = "hello.txt"
 # args = "--minimized"
 
-# 依赖项：目前只解析校验，不会真的下载安装。
-# 下面是写法示例，保持注释状态；后续阶段启用时再打开。
+# 依赖项：安装前真检测，缺失按 action 处理（install 下载补装 /
+# prompt 停下报错退出码 7 / warn 警告继续）。kind 可选
+# windows-app-runtime / dotnet / webview2 / vcredist / custom。
+# 下面是写法示例，保持注释状态。
 # [[dependencies]]
 # id = "webview2"
 # name = "Microsoft Edge WebView2 Runtime"
+# kind = "webview2"
+# action = "install"
 # url = "https://example.com/webview2-setup.exe"
 # silent_args = "/silent /install"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -133,10 +137,17 @@ description = "一份示例文档，不装也不影响使用"
 default = true
 component = "docs"
 
-# 更新 feed 预留（现在只解析校验、不联网）：
+# 增量更新：dropkit feed 生成 feed.json 与文件一起发布；
+# 已安装应用用 /check-update 查、/update 只下载改动文件应用。
 # [update]
 # feed_url = "https://example.com/hello-app/feed.json"
 # channel = "stable"
+#
+# 代码签名（打包后 signtool，证书自备；密码走环境变量
+# DROPKIT_CERT_PASSWORD）。也可以用打包参数 --cert-thumbprint。
+# [signing]
+# cert_thumbprint = "0000000000000000000000000000000000000000"
+# timestamp_url = "https://timestamp.example.com"
 
 # 扩展命名空间：[extensions] 下可以放任意键值供未来/第三方扩展，
 # 不会因未知字段报错，会原样进安装包 manifest。其他位置的未知字段仍报错防拼写错误。
