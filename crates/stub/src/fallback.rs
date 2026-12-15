@@ -34,7 +34,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use engine::config::AnswerValue;
 use engine::protocol::{CustomPage, InitComponent, InstallRequest, Outbound};
 use windows::core::{PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HICON, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW,

@@ -350,17 +350,20 @@ fn run_fallback(
     mode: &GuiMode,
     mut logger: Logger,
 ) -> i32 {
-    let manifest = &package.manifest;
-    let spec = &manifest.spec;
     let lang = system_lang();
     let mut init = match mode {
         GuiMode::Uninstall { dir, state } => {
-            uninstall_init_message(manifest, state, dir, &coordinator_capabilities())
+            uninstall_init_message(&package.manifest, state, dir, &coordinator_capabilities())
         }
-        GuiMode::Install => {
-            init_message_with_capabilities(manifest, default_dir, &coordinator_capabilities())
-        }
+        GuiMode::Install => init_message_with_capabilities(
+            &package.manifest,
+            default_dir,
+            &coordinator_capabilities(),
+        ),
     };
+    let spec_app = package.manifest.spec.app.clone();
+    let spec_ui = package.manifest.spec.ui.clone();
+    let spec_strings = package.manifest.spec.strings.clone();
     apply_component_preselection(&mut init, args);
     let (components, license_text, install_size_bytes, custom_pages) = match &init {
         Outbound::Init {
@@ -393,9 +396,9 @@ fn run_fallback(
             state.publisher.clone(),
         ),
         GuiMode::Install => (
-            spec.app.name.clone(),
-            spec.app.version.clone(),
-            spec.app.publisher.clone(),
+            spec_app.name.clone(),
+            spec_app.version.clone(),
+            spec_app.publisher.clone(),
         ),
     };
     let data = WizardData {
@@ -406,8 +409,8 @@ fn run_fallback(
         components,
         default_dir: default_dir.to_string_lossy().into_owned(),
         install_size_bytes,
-        main_exe: spec.app.main_exe.clone().unwrap_or_default(),
-        strings: crate::strings::resolve(&spec.strings, lang),
+        main_exe: spec_app.main_exe.clone().unwrap_or_default(),
+        strings: crate::strings::resolve(&spec_strings, lang),
         lang: lang.to_string(),
         has_desktop_shortcut: spec
             .shortcuts
@@ -417,7 +420,7 @@ fn run_fallback(
             .shortcuts
             .iter()
             .any(|s| s.location == ShortcutLocation::StartMenu),
-        min_progress_ms: spec.ui.min_progress_ms,
+        min_progress_ms: spec_ui.min_progress_ms,
         custom_pages,
         icon_path,
         mode: if mode.is_uninstall() {
