@@ -859,6 +859,26 @@ jobs:
           }
           Write-Host "图形打包器 OK: 生成、静默安装、卸载零残留"
 
+      - name: 组装发布资产（打包器压缩包、CLI、示例安装包）
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch 'version\s*=\s*"([^"]+)"') { throw "Cargo.toml 未找到 workspace 版本" }
+          $version = $Matches[1]
+          $out = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $zip = Join-Path $out "DropKit-Builder-v$version-win-x64.zip"
+          Compress-Archive -Path ui\builder-publish\* -DestinationPath $zip -Force
+          Copy-Item target\release\dropkit.exe (Join-Path $out "dropkit.exe")
+          Copy-Item $env:GUI_SETUP_EXE (Join-Path $out "HelloSetup.exe")
+          Get-ChildItem $out | ForEach-Object { Write-Host "发布资产: $($_.Name)  $($_.Length) bytes" }
+
+      - name: 上传发布资产
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-release-assets
+          path: ${{ runner.temp }}\release-assets
+          if-no-files-found: error
+
       - name: 增量更新（本地 feed：改一、加一、删一、坏哈希回滚）
         run: |
           $PSNativeCommandUseErrorActionPreference = $false

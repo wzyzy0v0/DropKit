@@ -20,9 +20,9 @@ crates/
   stub/      Setup.exe 本体薄壳，构建产物名 dropkit-stub.exe。只负责读自身尾部的
              payload、解析参数、调 engine，不写业务逻辑，体积要压住。
   pack/      打包 CLI，构建产物名 dropkit（Windows 下 dropkit.exe）。
-             子命令 init / validate / build / inspect。
+             子命令 init / validate / build / inspect / feed / sign。
 assets/      logo.svg 源文件、多尺寸 PNG、dropkit.ico（stub 图标）。
-ui/          WinUI 3 前端（C#）。构建见 ui/README.md。
+ui/          WinUI 3 前端（C#，DropKit.UI）与图形打包器（DropKit.Builder）。构建见 ui/README.md。
 docs/        配置 schema、包格式、前端协议说明。
 examples/    示例应用，hello-app 是最小可打包例子，CI 也拿它做端到端测试。
 .github/workflows/
@@ -84,7 +84,8 @@ cargo clippy --all-targets -- -D warnings
 
 ## 下一步
 
-- 增量更新、依赖检测补装、签名已落地；后续按需再扩（chunk 级 delta 下载、向导内更新提示）。
+- v0.1.0 已发布（GitHub Release：图形打包器压缩包、打包 CLI、示例安装包、SHA256SUMS）；增量更新、依赖检测补装、签名、自定义向导页、图标注入均已落地并经 Windows 真机验证。
+- 后续按需再扩：chunk 级 delta 下载、向导内更新提示。
 
 ## 已知的坑
 

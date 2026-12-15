@@ -37,7 +37,12 @@
 
 ## 下载安装
 
-示例安装包 `HelloSetup.exe` 在 [Releases](https://github.com/wzyzy0v0/DropKit/releases) 下载，直接运行即可体验完整向导。给自己的应用打包见「从源码构建」。
+[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.1.0 正式资产：
+
+- `DropKit-Builder-v0.1.0-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
+- `dropkit.exe`：打包命令行工具，配合安装器本体 `dropkit-stub.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
+- `HelloSetup.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
+- `SHA256SUMS`：以上资产的 SHA-256 校验值。
 
 
 卸载可从 Windows 设置的「已安装的应用」进入，也可直接运行安装目录下的 `uninstall.exe`，确认页可勾选保留安装目录中的用户文件。
@@ -49,8 +54,8 @@
 - 在 `installer.toml` 中声明应用信息、文件、组件、快捷方式、文件关联、URL 协议与自启动项，执行 `dropkit build` 生成单个 `Setup.exe`。
 - 每个文件单独 zstd 压缩并校验 SHA-256，安装包损坏时在安装前明确报错。
 - 安装器本体（stub）约 0.95 MiB，应用数据附加在文件尾部。带 WinUI
-  界面的示例安装包约 2.6 MiB：前端发布目录约 5.4 MiB（投影程序集
-  发布时裁剪），压缩后随包分发。
+  界面的示例安装包约 2.77 MB：前端发布目录约 5.4 MiB（投影程序集
+  发布时裁剪、去掉 PDB），压缩后随包分发。
 - `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`），`feed` 生成更新清单，`sign` 给已打好的包补签。
 - 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，填应用信息与选项，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
 
@@ -63,6 +68,8 @@
 - 进度平滑显示，小包不会一闪而过，最短展示 3.5 秒可配置，当前文件看得清；实际安装不拖慢。
 - 界面本身不需要管理员权限，真正写入时才弹 UAC。
 - 打开安装器和卸载器不会弹出终端窗口。
+- 自定义向导页 `[[ui.pages]]`：文本、单行输入、多选、单选四种页，双前端渲染，答案写入状态文件，选项可关联组件决定装不装。
+- 应用图标 `[app] icon`：`.ico` 打包时替换安装器文件图标，并用于向导窗口、任务栏与卸载列表图标。
 
 ### 安装与卸载
 
