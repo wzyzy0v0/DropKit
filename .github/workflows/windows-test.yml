@@ -320,6 +320,7 @@ jobs:
           $mui = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
           New-Item -Force $mui | Out-Null
           New-ItemProperty -Force $mui -Name "$autoDir\uninstall.exe" -Value "Hello App" | Out-Null
+          New-Item -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" | Out-Null
           New-ItemProperty -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Hello App" -Value "`"$autoDir\hello.txt`"" | Out-Null
           New-Item -Force "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app" | Out-Null
           $p = Start-Process (Join-Path $autoDir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
