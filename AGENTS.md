@@ -28,6 +28,7 @@ examples/    示例应用，hello-app 是最小可打包例子，CI 也拿它做
 .github/workflows/
   ci.yml             ubuntu 上 cargo test + fmt/clippy + stub 体积报告。
   windows-test.yml   windows-latest 上打包、静默安装、升级、降级拒绝、卸载、回滚的端到端验证。
+  release.yml        手动触发：构建正式资产并上传 GitHub Release（说明见 .github/release-notes.md）。
 ```
 
 安装到用户机器上的东西：

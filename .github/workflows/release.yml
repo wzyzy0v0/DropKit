@@ -1,0 +1,78 @@
+# DropKit 正式发布：构建图形打包器、打包 CLI 与示例安装包，
+# 生成 SHA256SUMS 后上传到对应版本的 GitHub Release。
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装 .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 构建引擎、CLI 与前端
+        run: |
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
+          dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-contained false -o ui\publish
+          if ($LASTEXITCODE -ne 0) { throw "WinUI 前端发布失败" }
+          dotnet publish ui\DropKit.Builder\DropKit.Builder.csproj -c Release -r win-x64 --self-contained false -o ui\builder-publish
+          if ($LASTEXITCODE -ne 0) { throw "图形打包器发布失败" }
+          Copy-Item target\release\dropkit.exe ui\builder-publish\
+          Copy-Item target\release\dropkit-stub.exe ui\builder-publish\
+          New-Item -ItemType Directory -Force ui\builder-publish\ui | Out-Null
+          Copy-Item -Recurse -Force ui\publish\* ui\builder-publish\ui\
+
+      - name: 组装发布资产
+        run: |
+          $version = "${{ inputs.tag }}".TrimStart("v")
+          $out = Join-Path $env:RUNNER_TEMP "release-assets"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Compress-Archive -Path ui\builder-publish\* -DestinationPath (Join-Path $out "DropKit-Builder-v$version-win-x64.zip") -Force
+          Copy-Item target\release\dropkit.exe (Join-Path $out "dropkit.exe")
+          .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out (Join-Path $out "HelloSetup.exe")
+          if ($LASTEXITCODE -ne 0) { throw "示例安装包打包失败" }
+          $lines = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $lines | Set-Content (Join-Path $out "SHA256SUMS") -Encoding ascii
+          Get-ChildItem $out | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
+          Get-Content (Join-Path $out "SHA256SUMS")
+          "ASSET_DIR=$out" >> $env:GITHUB_ENV
+
+      - name: 创建或更新 Release 并上传资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $files = Get-ChildItem $env:ASSET_DIR -File | ForEach-Object { $_.FullName }
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $tag @files --repo $env:GITHUB_REPOSITORY --title "DropKit $tag" --notes-file .github/release-notes.md --target $env:GITHUB_SHA
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Release 上传失败" }
