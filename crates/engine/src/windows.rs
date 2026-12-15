@@ -588,7 +588,7 @@ fn reg_value_names(root: HKEY, subkey: &str) -> Vec<String> {
             RegEnumValueW(
                 handle,
                 index,
-                Some(PWSTR(buf.as_mut_ptr())),
+                PWSTR(buf.as_mut_ptr()),
                 &mut len,
                 None,
                 None,
@@ -840,9 +840,7 @@ fn current_user_sid() -> Option<String> {
             len += 1;
         }
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text.0, len));
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-            sid_text.0 as *mut _,
-        )));
+        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(sid_text.0 as *mut _));
         Some(sid)
     }
 }

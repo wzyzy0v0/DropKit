@@ -48,6 +48,9 @@
 - 每个文件单独 zstd 压缩并校验 SHA-256，安装包损坏时在安装前明确报错。
 - 安装器本体（stub）约 0.68 MiB，应用数据附加在文件尾部。
 - `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`）。
+- 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，填应用信息与选项，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
+
+<p align="center"><img src="docs/screenshot-builder.png" width="840" alt="图形打包器"></p>
 
 ### 安装向导
 
@@ -71,7 +74,7 @@
 - 依赖项检测接口已预留，自动下载安装依赖尚未实现。
 - 安装包还不能做 Authenticode 代码签名，原因见 [docs/包格式.md](docs/包格式.md)。
 - 自动更新尚未实现，更新 feed 接口已预留。
-- GUI 打包器、配置里声明自定义向导页尚未实现。
+- 配置里声明自定义向导页尚未实现。
 
 ## 从源码构建
 
@@ -86,6 +89,12 @@ cargo build --release
 ```powershell
 .\target\release\dropkit.exe validate examples\hello-app\installer.toml
 .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --out HelloSetup.exe
+```
+
+图形打包器：发布后把 `dropkit.exe`、`dropkit-stub.exe` 与前端发布目录（改名为 `ui`）放到打包器 exe 同目录，直接运行即可拖文件打包：
+
+```powershell
+dotnet publish ui\DropKit.Builder\DropKit.Builder.csproj -c Release -r win-x64 --self-contained false -o ui\builder-publish
 ```
 
 带 WinUI 界面打包：先发布前端，再加 `--ui-dir`（细节见 [ui/README.md](ui/README.md)）：

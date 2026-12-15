@@ -1,0 +1,128 @@
+<Application
+    x:Class="DropKit.Builder.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!--
+              UI 规范（用户亲定）：中性色底与文字、明暗对比突出主操作、
+              禁渐变发光、固定间距圆角档位、组内紧凑组间留白、同类元素
+              左对齐、统一线性图标、界面禁 emoji / 感叹号 / 装饰徽章。
+              因此这里只做两件事：把系统强调色收敛到 DropKit 的 Azure
+              #0078D4（仅主按钮、进度条、勾选、当前步骤等强调处使用），
+              其余全部用主题中性色资源，深浅色跟随系统，不写死任何
+              底色/字色。根背景不涂死，Mica 材质透出来（MainWindow
+              代码里设 MicaBackdrop）；内容装进一张居中卡片，卡外 Mica。
+            -->
+            <Color x:Key="SystemAccentColor">#0078D4</Color>
+            <Color x:Key="SystemAccentColorLight1">#2B88D8</Color>
+            <Color x:Key="SystemAccentColorLight2">#5CA8E0</Color>
+            <Color x:Key="SystemAccentColorLight3">#8FC3EA</Color>
+            <Color x:Key="SystemAccentColorDark1">#0067B8</Color>
+            <Color x:Key="SystemAccentColorDark2">#005A9E</Color>
+            <Color x:Key="SystemAccentColorDark3">#004E8C</Color>
+
+            <!-- 固定档位：卡内页边距 28/18，组间距 8/12，行间距 4/6/8；
+                 控件圆角 6，居中卡片圆角 12。 -->
+            <Thickness x:Key="PagePadding">28,18,28,18</Thickness>
+            <CornerRadius x:Key="ControlCornerRadius">6</CornerRadius>
+            <CornerRadius x:Key="CardCornerRadius">12</CornerRadius>
+
+            <Style x:Key="PageTitleTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="20" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <Style x:Key="BodyTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="LineHeight" Value="20" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <Style x:Key="SecondaryTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="LineHeight" Value="18" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <Style x:Key="FieldLabelTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+            </Style>
+
+            <!-- 信息行：左标签次要色，右值主色，同类左边缘对齐。 -->
+            <Style x:Key="InfoLabelTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <Style x:Key="InfoValueTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+
+            <!-- 线性图标统一档位：15px 次要色（Segoe Fluent Icons）。 -->
+            <Style x:Key="NoteIconStyle" TargetType="FontIcon">
+                <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                <Setter Property="FontSize" Value="15" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Style>
+
+            <!-- 居中卡片：主题卡片底 + 卡片描边，圆角 12。深浅色都由主题
+                 资源决定；卡内不再嵌套同款大卡片，靠分隔线分节。 -->
+            <Style x:Key="CardBorderStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="{StaticResource CardCornerRadius}" />
+            </Style>
+
+            <!-- 组件列表行：扁平排布，分隔线分行（代码生成时套用）。 -->
+            <Style x:Key="ComponentRowStyle" TargetType="Border">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="0,0,0,1" />
+            </Style>
+
+            <!-- 页脚居中按钮组：主按钮 Azure 宽按钮 176x42，次按钮中性
+                 同高，取消弱化为无边框次要色。明暗对比突出主操作，
+                 不靠渐变发光。 -->
+            <Style x:Key="WizardButtonStyle" TargetType="Button">
+                <Setter Property="MinWidth" Value="112" />
+                <Setter Property="Height" Value="42" />
+                <Setter Property="Padding" Value="20,0,20,0" />
+                <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            </Style>
+
+            <Style x:Key="WizardPrimaryButtonStyle" TargetType="Button"
+                   BasedOn="{StaticResource AccentButtonStyle}">
+                <Setter Property="Width" Value="176" />
+                <Setter Property="Height" Value="42" />
+                <Setter Property="Padding" Value="20,0,20,0" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            </Style>
+
+            <Style x:Key="WizardWeakButtonStyle" TargetType="Button"
+                   BasedOn="{StaticResource SubtleButtonStyle}">
+                <Setter Property="MinWidth" Value="88" />
+                <Setter Property="Height" Value="42" />
+                <Setter Property="Padding" Value="16,0,16,0" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Setter Property="CornerRadius" Value="{StaticResource ControlCornerRadius}" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

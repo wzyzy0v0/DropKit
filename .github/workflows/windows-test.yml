@@ -623,6 +623,93 @@ jobs:
             Set-ItemProperty $personalize SystemUsesLightTheme 1
           }
 
+      - name: 图形打包器（生成示例安装包并截图）
+        run: |
+          dotnet publish ui\DropKit.Builder\DropKit.Builder.csproj -c Release -r win-x64 --self-contained false -o ui\builder-publish
+          if ($LASTEXITCODE -ne 0) { throw "打包器发布失败，退出码 $LASTEXITCODE" }
+          if (-not (Test-Path "ui\builder-publish\DropKit.Builder.exe")) { throw "打包器产物缺失" }
+          Copy-Item target\release\dropkit.exe ui\builder-publish\
+          Copy-Item target\release\dropkit-stub.exe ui\builder-publish\
+          New-Item -ItemType Directory -Force ui\builder-publish\ui | Out-Null
+          Copy-Item -Recurse -Force ui\publish\* ui\builder-publish\ui\
+
+          # 示例数据截图：启动打包器，等生成按钮出现后截窗口
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName System.Drawing
+          $builder = Start-Process ui\builder-publish\DropKit.Builder.exe -PassThru -ArgumentList @("--sample")
+          try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "BuildButton")
+            $deadline = (Get-Date).AddSeconds(60)
+            $el = $null
+            while ((Get-Date) -lt $deadline -and -not $el) {
+              $el = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+                [System.Windows.Automation.TreeScope]::Descendants, $cond)
+              if (-not $el) { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $el) { throw "打包器界面 60 秒内未出现生成按钮" }
+            Start-Sleep -Seconds 2
+            $winCond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+              [System.Windows.Automation.ControlType]::Window)
+            $crop = $null
+            foreach ($win in [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+                [System.Windows.Automation.TreeScope]::Children, $winCond)) {
+              if ($win.Current.Name -match "DropKit") {
+                $r = $win.Current.BoundingRectangle
+                if ($r.Width -gt 400) {
+                  $crop = New-Object System.Drawing.Rectangle(
+                    [int]$r.X + 8, [int]$r.Y + 8, [int]$r.Width - 16, [int]$r.Height - 16)
+                  break
+                }
+              }
+            }
+            if (-not $crop) { throw "找不到打包器窗口矩形" }
+            $raw = New-Object System.Drawing.Bitmap($crop.Width, $crop.Height)
+            $gfx = [System.Drawing.Graphics]::FromImage($raw)
+            try { $gfx.CopyFromScreen($crop.Location, [System.Drawing.Point]::Empty, $crop.Size) }
+            finally { $gfx.Dispose() }
+            $bmp = New-Object System.Drawing.Bitmap(840, 600)
+            $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+              $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $gfx.DrawImage($raw, 0, 0, 840, 600)
+              $shot = Join-Path $env:SCREENSHOT_DIR "builder-01-main.png"
+              $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+              Write-Host "打包器截图: $shot (840x600)"
+            } finally { $gfx.Dispose(); $bmp.Dispose(); $raw.Dispose() }
+          } finally {
+            if (-not $builder.HasExited) { $builder.Kill() }
+          }
+
+          # 自动化生成：打开示例配置直接生成安装包，再静默安装/卸载
+          $builtSetup = Join-Path $env:RUNNER_TEMP "BuilderHelloSetup.exe"
+          $builderDir = Join-Path $env:RUNNER_TEMP "BuilderHelloApp"
+          $config = (Resolve-Path examples\hello-app\installer.toml).Path
+          $p = Start-Process ui\builder-publish\DropKit.Builder.exe -Wait -PassThru -ArgumentList @(
+            "--config", "`"$config`"", "--build", "`"$builtSetup`"")
+          if ($p.ExitCode -ne 0) { throw "打包器自动化生成失败，退出码 $($p.ExitCode)" }
+          if (-not (Test-Path $builtSetup)) { throw "打包器未生成安装包: $builtSetup" }
+          Write-Host "打包器生成安装包: $((Get-Item $builtSetup).Length) bytes"
+          $p = Start-Process $builtSetup -Wait -PassThru -ArgumentList @(
+            "/silent", "`"/dir=$builderDir`"")
+          if ($p.ExitCode -ne 0) { throw "打包器生成的安装包静默安装失败，退出码 $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $builderDir "hello.txt"))) { throw "打包器安装包安装后缺 hello.txt" }
+          $p = Start-Process (Join-Path $builderDir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 0) { throw "打包器安装包卸载失败，退出码 $($p.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $builderDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $builderDir) { throw "打包器安装包卸载后文件夹残留: $builderDir" }
+          foreach ($key in @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app",
+            "HKLM:\SOFTWARE\Classes\.hello",
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.hello"
+          )) {
+            if (Test-Path $key) { throw "打包器安装包卸载后注册表残留: $key" }
+          }
+          Write-Host "图形打包器 OK: 生成、静默安装、卸载零残留"
+
       - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
         if: always()
         run: |
