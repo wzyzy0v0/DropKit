@@ -34,13 +34,11 @@
     <SelfContained>false</SelfContained>
 
     <!-- 产物是整目录，不做单文件（与 unpackaged 文件布局冲突）。
-         发布裁剪开 partial：只裁标记为可裁剪的库（Windows SDK /
-         WinUI 投影占发布目录绝大部分），应用本体不裁。协议序列化
-         已改手写 JsonObject，不依赖反射。GUI 自动化全程覆盖裁剪后
-         的前端，裁坏了 CI 会红。 -->
+         PublishTrimmed 要求自包含，与框架依赖定版冲突（NETSDK1102），
+         投影程序集改在发布后用 ILLink partial 裁剪，见文件末尾目标。
+         协议序列化已改手写 JsonObject，不依赖反射。GUI 自动化全程
+         覆盖裁剪后的前端，裁坏了 CI 会红。 -->
     <PublishSingleFile>false</PublishSingleFile>
-    <PublishTrimmed>true</PublishTrimmed>
-    <TrimMode>partial</TrimMode>
     <!-- 发布目录不带 PDB：安装包里用不上，纯占体积。 -->
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
@@ -62,6 +60,9 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
+    <!-- 发布后手动 ILLink 裁投影程序集用（PublishTrimmed 要求自包含）。 -->
+    <PackageReference Include="Microsoft.NET.ILLink.Tasks" Version="10.0.*"
+                      PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
@@ -85,6 +86,32 @@
           DestinationFiles="$(PublishDir)resources.pri"
           SkipUnchangedFiles="true"
           Condition="Exists('$(TargetDir)$(AssemblyName).pri') and !Exists('$(PublishDir)resources.pri')" />
+  </Target>
+
+  <!-- 发布后裁剪投影程序集：partial 模式只裁标记为可裁剪的库
+       （Windows SDK / WinUI 投影占发布目录绝大部分），应用本体
+       作为根程序集完整保留。裁剪结果覆盖回发布目录。 -->
+  <Target Name="TrimProjectionAssemblies" AfterTargets="Publish">
+    <ItemGroup>
+      <_TrimInput Include="$(PublishDir)DropKit.UI.dll" />
+      <_TrimInput Include="$(PublishDir)Microsoft.Windows.SDK.NET.dll" />
+      <_TrimInput Include="$(PublishDir)Microsoft.WinUI.dll" />
+      <_TrimInput Include="$(PublishDir)Microsoft.InteractiveExperiences.Projection.dll" />
+      <_TrimInput Include="$(PublishDir)Microsoft.Web.WebView2.Core.dll" />
+      <_TrimInput Include="$(PublishDir)Microsoft.Web.WebView2.Core.Projection.dll" />
+      <_TrimInput Include="$(PublishDir)WinRT.Runtime.dll" />
+    </ItemGroup>
+    <ILLink AssemblyPaths="@(_TrimInput)"
+            RootAssemblyNames="DropKit.UI"
+            TrimMode="partial"
+            OutputDirectory="$(PublishDir)trimmed\"
+            ReferenceAssemblyPaths="$(PublishDir);$(NetCoreTargetingPackRoot)"
+            SingleWarn="false" />
+    <ItemGroup>
+      <_TrimmedOutput Include="$(PublishDir)trimmed\*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_TrimmedOutput)" DestinationFolder="$(PublishDir)" />
+    <RemoveDir Directories="$(PublishDir)trimmed" />
   </Target>
 
 </Project>

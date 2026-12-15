@@ -98,7 +98,7 @@ public sealed class ProtocolClient : IDisposable
         var capabilities = new JsonArray();
         foreach (var capability in FrontendCapabilities.All)
         {
-            capabilities.Add(capability);
+            capabilities.Add(JsonValue.Create(capability));
         }
         await SendJsonAsync(new JsonObject
         {
@@ -117,7 +117,7 @@ public sealed class ProtocolClient : IDisposable
         var components = new JsonArray();
         foreach (var component in options.Components)
         {
-            components.Add(component);
+            components.Add(JsonValue.Create(component));
         }
         var answers = new JsonObject();
         foreach (var (pageId, value) in options.Answers)
@@ -147,7 +147,7 @@ public sealed class ProtocolClient : IDisposable
             var array = new JsonArray();
             foreach (var choice in choices)
             {
-                array.Add(choice);
+                array.Add(JsonValue.Create(choice));
             }
             return array;
         }

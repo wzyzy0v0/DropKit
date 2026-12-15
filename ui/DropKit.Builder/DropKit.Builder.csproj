@@ -34,13 +34,9 @@
     <SelfContained>false</SelfContained>
 
     <!-- 产物是整目录，不做单文件（与 unpackaged 文件布局冲突）。
-         发布裁剪开 partial：只裁标记为可裁剪的库（Windows SDK /
-         WinUI 投影占发布目录绝大部分），应用本体不裁。协议序列化
-         已改手写 JsonObject，不依赖反射。GUI 自动化全程覆盖裁剪后
-         的前端，裁坏了 CI 会红。 -->
+         PublishTrimmed 要求自包含，与框架依赖定版冲突（NETSDK1102）；
+         打包器不进安装包，只去 PDB 与多余卫星资源，不做 ILLink 裁剪。 -->
     <PublishSingleFile>false</PublishSingleFile>
-    <PublishTrimmed>true</PublishTrimmed>
-    <TrimMode>partial</TrimMode>
     <!-- 发布目录不带 PDB：安装包里用不上，纯占体积。 -->
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
