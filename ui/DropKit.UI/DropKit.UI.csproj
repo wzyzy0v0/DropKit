@@ -96,16 +96,11 @@
       <_TrimInput Include="$(PublishDir)DropKit.UI.dll" />
       <_TrimInput Include="$(PublishDir)Microsoft.Windows.SDK.NET.dll" />
       <_TrimInput Include="$(PublishDir)Microsoft.WinUI.dll" />
-      <_TrimInput Include="$(PublishDir)Microsoft.InteractiveExperiences.Projection.dll" />
-      <_TrimInput Include="$(PublishDir)Microsoft.Web.WebView2.Core.dll" />
-      <_TrimInput Include="$(PublishDir)Microsoft.Web.WebView2.Core.Projection.dll" />
       <_TrimInput Include="$(PublishDir)WinRT.Runtime.dll" />
     </ItemGroup>
     <ItemGroup>
       <_TrimRefDir Include="@(ReferencePath->'%(RootDir)%(Directory)')" />
     </ItemGroup>
-    <Message Importance="high" Text="ILLink inputs: @(_TrimInput)" />
-    <Message Importance="high" Text="ILLink ref dirs: @(_TrimRefDir)" />
     <ILLink AssemblyPaths="@(_TrimInput)"
             RootAssemblyNames="DropKit.UI"
             TrimMode="partial"
