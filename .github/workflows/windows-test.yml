@@ -660,7 +660,7 @@ jobs:
                 $r = $win.Current.BoundingRectangle
                 if ($r.Width -gt 400) {
                   $crop = New-Object System.Drawing.Rectangle(
-                    [int]$r.X + 8, [int]$r.Y + 8, [int]$r.Width - 16, [int]$r.Height - 16)
+                    ([int]$r.X + 8), ([int]$r.Y + 8), ([int]$r.Width - 16), ([int]$r.Height - 16))
                   break
                 }
               }
