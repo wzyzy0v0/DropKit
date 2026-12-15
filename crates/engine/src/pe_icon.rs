@@ -582,7 +582,10 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
             va_limit - virtual_address
         )));
     }
-    let new_raw_size = align_up(section.len() as u32, layout.file_alignment);
+    // Never shrink the raw section: when the rebuilt resources
+    // fit the old raw space, write them in place and shift
+    // nothing. Only a larger icon splices the tail of the file.
+    let new_raw_size = align_up(section.len() as u32, layout.file_alignment).max(raw_size);
     let delta = new_raw_size as i64 - raw_size as i64;
     // Splice: everything before the resource section, the rebuilt
     // section, then the rest of the file shifted by delta.
