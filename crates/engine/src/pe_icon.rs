@@ -132,7 +132,6 @@ struct PeLayout {
     section_table: usize,
     section_count: usize,
     file_alignment: u32,
-    section_alignment: u32,
     /// Index of the section holding the resource directory.
     rsrc_section: usize,
     rsrc_rva: u32,
@@ -196,7 +195,6 @@ fn parse_layout(pe: &[u8]) -> Result<PeLayout> {
         section_table,
         section_count,
         file_alignment,
-        section_alignment,
         rsrc_section,
         rsrc_rva,
     })

@@ -65,7 +65,27 @@ jobs:
           .\target\release\dropkit.exe validate examples\hello-app\installer.toml
           if ($LASTEXITCODE -ne 0) { throw "dropkit validate 失败，退出码 $LASTEXITCODE" }
 
+          # PE 节表诊断：图标替换重写资源节后布局可查。
+          function Show-PeSections([string]$Path) {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            $pe = [BitConverter]::ToUInt32($bytes, 0x3c)
+            $sections = [BitConverter]::ToUInt16($bytes, $pe + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
+            $table = $pe + 24 + $optSize
+            Write-Host "PE $Path ($($bytes.Length) bytes, $sections sections)"
+            for ($i = 0; $i -lt $sections; $i++) {
+              $o = $table + $i * 40
+              $name = [Text.Encoding]::ASCII.GetString($bytes, $o, 8).Trim([char]0)
+              $vsize = [BitConverter]::ToUInt32($bytes, $o + 8)
+              $va = [BitConverter]::ToUInt32($bytes, $o + 12)
+              $rawSize = [BitConverter]::ToUInt32($bytes, $o + 16)
+              $rawPtr = [BitConverter]::ToUInt32($bytes, $o + 20)
+              Write-Host ("  {0} VA=0x{1:X} VSize=0x{2:X} RawPtr=0x{3:X} RawSize=0x{4:X}" -f $name, $va, $vsize, $rawPtr, $rawSize)
+            }
+          }
+          Show-PeSections target\release\dropkit-stub.exe
           .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --out $env:SETUP_EXE
+          Show-PeSections $env:SETUP_EXE
           if ($LASTEXITCODE -ne 0) { throw "dropkit build 失败，退出码 $LASTEXITCODE" }
           if (-not (Test-Path $env:SETUP_EXE)) { throw "打包产物不存在: $env:SETUP_EXE" }
           Write-Host "安装包大小: $((Get-Item $env:SETUP_EXE).Length) bytes"
