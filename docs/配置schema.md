@@ -227,7 +227,7 @@ license = "license.txt"
 - `[[files]]` 的 `component` 如果写了，必须能在 `[[components]]` 里找到对应 id；组件 id 不许重复。
 - `required = true` 的组件，其 `default` 视为始终勾选；安装时 `/components=` 传了不存在的组件 id 直接报错（退出码 2），不许默默忽略。`depends_on` 引用的 id 必须存在、不许自依赖、不许循环；`condition` 只接受 `arch=...` / `os=...` 形式。
 - `schema_version` 高于工具支持版本报错；`[ui] mode` 只接受 `auto` / `fallback` / `none`；`[ui] license` 必须是安全的相对路径且文件存在；`[update] feed_url` 必须是 `https://` 开头。
-- `[app] icon` 必须是安全的相对路径、`.ico` 或 `.png`，文件存在且格式可解析（`.ico` 目录与图片范围、`.png` 签名），大小上限 2 MiB。`.ico` 打包时还要能替换 stub 的 PE 图标资源：stub 必须是带资源节的 PE、资源节在最后、无签名与 overlay，否则打包报错，不静默跳过。
+- `[app] icon` 必须是安全的相对路径、`.ico` 或 `.png`，文件存在且格式可解析（`.ico` 目录与图片范围、`.png` 签名），大小上限 2 MiB。`.ico` 打包时还要能替换 stub 的 PE 图标资源：stub 必须是带资源节的 PE、无签名与 overlay，图标须装得进资源节的虚拟地址空间，否则打包报错，不静默跳过。
 - `[[ui.pages]]` 页 `id` 不许重复；`info`/`text` 页不许声明选项，`checkbox`/`radio` 页至少一个选项；选项 `component` 必须指向已声明组件；`radio` 的 `default` 必须是其选项之一、默认选项最多一个。
 - `[[shortcuts]]` 的 `location` 只接受 `desktop` 或 `start_menu`；`target` 必须是相对路径。
 - `[[associations]]` 的 `extension` 必须以点开头、只含字母数字；`prog_id` 非空。同一扩展名不许重复声明。

@@ -10,9 +10,14 @@
 //! runtime from the coordinator (see docs/前端协议.md).
 //!
 //! Safety rules, all checked before anything is written: the file
-//! must be a PE32/PE32+ image with a resource section that is the
-//! last section both by virtual address and by file offset, with
-//! no certificate table and no overlay data after it. Other
+//! must be a PE32/PE32+ image with a resource section, no
+//! certificate table and no overlay data. The rebuilt resource
+//! section keeps its virtual address; raw data of sections stored
+//! after it in the file is shifted by the size delta (their VAs do
+//! not move), and file-offset fields that point past it (section
+//! raw pointers, COFF symbol table, debug entries) are adjusted.
+//! The new section must still fit the VA gap before the next
+//! section. Other
 //! resource types (version info, manifest, ...) are preserved
 //! verbatim; only the icon group and its images are swapped. The
 //! rebuilt section is re-parsed and the new group verified against
@@ -122,6 +127,7 @@ struct Resource {
 }
 
 struct PeLayout {
+    coff_header: usize,
     optional_header: usize,
     section_table: usize,
     section_count: usize,
@@ -185,6 +191,7 @@ fn parse_layout(pe: &[u8]) -> Result<PeLayout> {
     let rsrc_section =
         rsrc_section.ok_or_else(|| bad("resource directory is not inside any section"))?;
     Ok(PeLayout {
+        coff_header: coff,
         optional_header: optional,
         section_table,
         section_count,
@@ -489,9 +496,18 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
     let raw_size = section_field(stub, &layout, rsrc, 16)?;
     let raw_ptr = section_field(stub, &layout, rsrc, 20)?;
 
-    // The resource section must be last by VA and by file offset,
-    // with nothing after it but zero padding, so growing it cannot
-    // collide with another section or overlay data.
+    // Sections stored after the resource section in the file are
+    // shifted by the size delta below; sections must not overlap
+    // the resource section's raw range, and there must be no
+    // overlay data past the last section.
+    let rsrc_raw_end = raw_ptr + raw_size;
+    if rsrc_raw_end as usize > stub.len() {
+        return Err(bad("resource section extends past end of stub"));
+    }
+    let mut last_raw_end = rsrc_raw_end;
+    // First VA after the resource section bounds how far the
+    // rebuilt section may grow in memory.
+    let mut va_limit = u32_at(stub, layout.optional_header + 56)?; // SizeOfImage
     for i in 0..layout.section_count {
         if i == rsrc {
             continue;
@@ -499,23 +515,24 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
         let va = section_field(stub, &layout, i, 12)?;
         let ptr = section_field(stub, &layout, i, 20)?;
         let size = section_field(stub, &layout, i, 16)?;
-        if va > virtual_address {
-            return Err(bad(
-                "stub resource section is not the last section; refusing to rewrite it",
-            ));
+        if va > virtual_address && va < va_limit {
+            va_limit = va;
         }
-        if size > 0 && ptr + size > raw_ptr {
-            return Err(bad(
-                "stub sections overlap the resource section; refusing to rewrite it",
-            ));
+        if size > 0 {
+            if ptr < rsrc_raw_end && ptr + size > raw_ptr {
+                return Err(bad(
+                    "stub sections overlap the resource section; refusing to rewrite it",
+                ));
+            }
+            last_raw_end = last_raw_end.max(ptr + size);
         }
     }
     let tail = stub
-        .get((raw_ptr + raw_size) as usize..)
-        .ok_or_else(|| bad("resource section extends past end of stub"))?;
+        .get(last_raw_end as usize..)
+        .ok_or_else(|| bad("stub sections extend past end of file"))?;
     if tail.iter().any(|b| *b != 0) {
         return Err(bad(
-            "stub has overlay data after the resource section; refusing to rewrite it",
+            "stub has overlay data after its sections; refusing to rewrite it",
         ));
     }
 
@@ -560,13 +577,25 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
     });
 
     let section = build_resource_section(&resources, virtual_address);
+    if virtual_address + section.len() as u32 > va_limit {
+        return Err(bad(format!(
+            "icon does not fit the stub resource section ({} bytes needed, {} available); use a smaller .ico",
+            section.len(),
+            va_limit - virtual_address
+        )));
+    }
     let new_raw_size = align_up(section.len() as u32, layout.file_alignment);
+    let delta = new_raw_size as i64 - raw_size as i64;
+    // Splice: everything before the resource section, the rebuilt
+    // section, then the rest of the file shifted by delta.
     let mut out = stub[..raw_ptr as usize].to_vec();
     out.extend_from_slice(&section);
     out.resize(raw_ptr as usize + new_raw_size as usize, 0);
+    out.extend_from_slice(&stub[rsrc_raw_end as usize..]);
 
-    // Patch headers: section sizes, resource directory size,
-    // SizeOfImage, and clear the checksum (loaders accept 0).
+    // Patch headers: section sizes, resource directory size, and
+    // clear the checksum (loaders accept 0). SizeOfImage is
+    // unchanged: no section VA moves.
     let section_header = layout.section_table + rsrc * 40;
     put_u32(&mut out, section_header + 8, section.len() as u32);
     put_u32(&mut out, section_header + 16, new_raw_size);
@@ -578,12 +607,64 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
         };
     put_u32(&mut out, dirs + 2 * 8, virtual_address);
     put_u32(&mut out, dirs + 2 * 8 + 4, section.len() as u32);
-    let size_of_image = align_up(
-        virtual_address + section.len() as u32,
-        layout.section_alignment,
-    );
-    put_u32(&mut out, layout.optional_header + 56, size_of_image);
     put_u32(&mut out, layout.optional_header + 64, 0);
+    if delta != 0 {
+        let shift = |value: u32| -> u32 {
+            if value >= rsrc_raw_end {
+                (value as i64 + delta) as u32
+            } else {
+                value
+            }
+        };
+        // Raw pointers (and COFF relocation/line-number pointers)
+        // of sections stored after the resource section.
+        for i in 0..layout.section_count {
+            if i == rsrc {
+                continue;
+            }
+            let header = layout.section_table + i * 40;
+            for field in [20usize, 24, 28] {
+                let value = u32_at(stub, header + field)?;
+                if value != 0 {
+                    put_u32(&mut out, header + field, shift(value));
+                }
+            }
+        }
+        // COFF symbol table pointer.
+        let symtab = u32_at(stub, layout.coff_header + 8)?;
+        if symtab != 0 {
+            put_u32(&mut out, layout.coff_header + 8, shift(symtab));
+        }
+        // Debug directory entries carry a file offset
+        // (PointerToRawData) next to their RVA; adjust the ones
+        // pointing past the resource section.
+        let debug_rva = u32_at(stub, dirs + 6 * 8)?;
+        let debug_size = u32_at(stub, dirs + 6 * 8 + 4)? as usize;
+        if debug_rva != 0 && debug_size >= 28 {
+            for i in 0..layout.section_count {
+                let va = section_field(stub, &layout, i, 12)?;
+                let vsize = section_field(stub, &layout, i, 8)?;
+                let ptr = section_field(stub, &layout, i, 20)?;
+                if debug_rva >= va && debug_rva < va + vsize.max(1) {
+                    let entries_off = (ptr + (debug_rva - va)) as usize;
+                    for entry in 0..debug_size / 28 {
+                        let field = entries_off + entry * 28 + 24;
+                        let value = u32_at(stub, field)?;
+                        if value != 0 && value >= rsrc_raw_end {
+                            // The entry itself may have shifted.
+                            let out_field = if field >= rsrc_raw_end as usize {
+                                (field as i64 + delta) as usize
+                            } else {
+                                field
+                            };
+                            put_u32(&mut out, out_field, shift(value));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     // Verify by re-parsing what we produced: the group must be
     // there and every image byte-identical to the source .ico.
@@ -723,6 +804,55 @@ mod tests {
         }
         // Old icon bytes are gone.
         assert!(!found.iter().any(|r| r.data == vec![0xAA; 24]));
+    }
+
+    #[test]
+    fn shifts_sections_after_rsrc() {
+        // Real stubs (MSVC linker) put .reloc after .rsrc in the
+        // file. Growing .rsrc must shift it, adjust its raw
+        // pointer, and keep its bytes intact.
+        let mut pe = make_pe();
+        let reloc_raw = pe.len();
+        pe.resize(reloc_raw + 0x200, 0);
+        pe[reloc_raw..reloc_raw + 6].copy_from_slice(b"RELOC!");
+        let coff = 0x84;
+        put_u16(&mut pe, coff + 2, 3); // sections
+        let optional = coff + 20;
+        put_u32(&mut pe, optional + 56, 0x4000); // size of image
+        let table = optional + 240;
+        pe[table + 80..table + 86].copy_from_slice(b".reloc");
+        put_u32(&mut pe, table + 80 + 8, 0x100);
+        put_u32(&mut pe, table + 80 + 12, 0x3000);
+        put_u32(&mut pe, table + 80 + 16, 0x200);
+        put_u32(&mut pe, table + 80 + 20, reloc_raw as u32);
+
+        // A bigger icon forces the resource section to grow.
+        let img = vec![0x7Fu8; 900];
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.push(48);
+        ico.push(48);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(img.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&img);
+
+        let out = replace_pe_icon(&pe, &ico).unwrap();
+        let layout = parse_layout(&out).unwrap();
+        let new_reloc_ptr = section_field(&out, &layout, 2, 20).unwrap() as usize;
+        assert!(new_reloc_ptr > reloc_raw, "reloc raw pointer shifted");
+        assert_eq!(&out[new_reloc_ptr..new_reloc_ptr + 6], b"RELOC!");
+        let found = collect_resources(&out, &layout).unwrap();
+        let entry = found
+            .iter()
+            .find(|r| r.type_name == ResName::Id(RT_ICON))
+            .unwrap();
+        assert_eq!(entry.data, img);
     }
 
     #[test]
