@@ -1,0 +1,5 @@
+/target
+*.log
+ui/**/bin/
+ui/**/obj/
+ui/publish/

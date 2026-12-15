@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Top layered sky-cyan backing card -->
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="#50B8FF"/>
+
+  <!-- Main Azure blue foreground container -->
+  <rect x="48" y="106" width="416" height="358" rx="88" fill="#0078D4"/>
+
+  <!-- Bottom light-blue installer tray slot -->
+  <path d="M150 352 H178 C190 352 196 359 200 369 C204 379 212 384 224 384 H288 C300 384 308 379 312 369 C316 359 322 352 334 352 H362 C376 352 386 362 386 376 V392 C386 406 376 416 362 416 H150 C136 416 126 406 126 392 V376 C126 362 136 352 150 352 Z" fill="#C7E6FF"/>
+
+  <!-- Crisp white downward installation arrow -->
+  <path d="M256 174 V320 M194 268 L256 330 L318 268" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
