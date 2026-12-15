@@ -74,6 +74,27 @@ pub struct Manifest {
     /// wizard license page. Absent when no license was configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_text: Option<String>,
+    /// Application icon (`[app] icon`) packed as a payload blob,
+    /// for the wizard window icon and the uninstall `DisplayIcon`
+    /// file. Absent when no icon was configured; old packages
+    /// simply have no icon and keep the DropKit default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<ManifestIcon>,
+}
+
+/// Packed application icon. `file.path` is the name it is written
+/// under (`.dropkit/app.ico` / `app.png` in the install dir, a
+/// temp file for the wizard); the blob itself uses the same
+/// zstd + sha256 format as every other payload file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ManifestIcon {
+    pub file: ManifestFile,
+}
+
+impl ManifestIcon {
+    pub fn is_ico(&self) -> bool {
+        self.file.path.to_lowercase().ends_with(".ico")
+    }
 }
 
 /// Where the pack CLI found the front-end publish directory.
@@ -242,6 +263,44 @@ pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option
     }
 }
 
+/// Read and validate the `[app] icon` file (relative to the config
+/// directory). Returns the packed file name (`app.ico`/`app.png`)
+/// and the raw bytes. `Ok(None)` when no icon is configured.
+pub fn read_app_icon(spec: &InstallerSpec, base_dir: &Path) -> Result<Option<(String, Vec<u8>)>> {
+    let Some(rel) = spec.app_icon_path() else {
+        return Ok(None);
+    };
+    let path = base_dir.join(rel);
+    let data = std::fs::read(&path).map_err(|e| {
+        Error::Config(vec![format!(
+            "app.icon '{rel}' cannot be read ({}): {e}",
+            path.display()
+        )])
+    })?;
+    if data.len() > 2 * 1024 * 1024 {
+        return Err(Error::Config(vec![format!(
+            "app.icon '{rel}' is {} bytes; icons are capped at 2 MiB",
+            data.len()
+        )]));
+    }
+    let lower = rel.to_lowercase();
+    if lower.ends_with(".ico") {
+        crate::pe_icon::parse_ico(&data)?;
+        Ok(Some(("app.ico".to_string(), data)))
+    } else if lower.ends_with(".png") {
+        if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(Error::Config(vec![format!(
+                "app.icon '{rel}' does not start with a PNG signature"
+            )]));
+        }
+        Ok(Some(("app.png".to_string(), data)))
+    } else {
+        Err(Error::Config(vec![format!(
+            "app.icon '{rel}' must be a .ico or .png file"
+        )]))
+    }
+}
+
 /// Build a complete setup package: stub bytes with payload appended.
 pub fn build_package(
     spec: &InstallerSpec,
@@ -264,6 +323,20 @@ pub fn build_package_with_frontend(
     spec.validate()?;
     let collected = collect_files(spec, base_dir)?;
     let license_text = read_license_text(spec, base_dir)?;
+    let app_icon = read_app_icon(spec, base_dir)?;
+    // An .ico also replaces the stub PE icon resources, so the
+    // setup/uninstaller file icon is the application icon. This
+    // needs a real PE stub and fails loudly otherwise (see
+    // pe_icon); a .png icon is runtime-only (wizard header +
+    // DisplayIcon file).
+    let stub_owned;
+    let stub_bytes = match &app_icon {
+        Some((name, data)) if name.ends_with(".ico") => {
+            stub_owned = crate::pe_icon::replace_pe_icon(stub_bytes, data)?;
+            &stub_owned
+        }
+        _ => stub_bytes,
+    };
     let payload_offset = stub_bytes.len() as u64;
     let mut out = Vec::with_capacity(stub_bytes.len() + 64 * 1024);
     out.extend_from_slice(stub_bytes);
@@ -285,6 +358,25 @@ pub fn build_package_with_frontend(
         offset += compressed.len() as u64;
         out.extend_from_slice(&compressed);
     }
+
+    let icon = match &app_icon {
+        None => None,
+        Some((name, data)) => {
+            let compressed = zstd::encode_all(&data[..], zstd_level)
+                .map_err(|e| Error::Payload(format!("zstd compress icon: {e}")))?;
+            let file = ManifestFile {
+                path: name.clone(),
+                size: data.len() as u64,
+                sha256: sha256_hex(data),
+                offset,
+                compressed_size: compressed.len() as u64,
+                component: None,
+            };
+            offset += compressed.len() as u64;
+            out.extend_from_slice(&compressed);
+            Some(ManifestIcon { file })
+        }
+    };
 
     let frontend = match frontend {
         None => None,
@@ -321,6 +413,7 @@ pub fn build_package_with_frontend(
         files,
         frontend,
         license_text,
+        icon,
     };
     let manifest_json = serde_json::to_vec(&manifest)
         .map_err(|e| Error::Payload(format!("manifest serialize: {e}")))?;
@@ -382,6 +475,14 @@ impl Package {
             return Err(Error::Payload("payload offset out of bounds".into()));
         }
         manifest.spec.validate()?;
+        if let Some(icon) = &manifest.icon {
+            if icon.file.path != "app.ico" && icon.file.path != "app.png" {
+                return Err(Error::Payload(format!(
+                    "manifest icon path '{}' is not app.ico/app.png",
+                    icon.file.path
+                )));
+            }
+        }
         if let Some(frontend) = &manifest.frontend {
             // A tampered manifest must not be able to make the coordinator
             // extract front-end files outside the temp UI directory.
@@ -437,6 +538,21 @@ impl Package {
             )));
         }
         Ok(data)
+    }
+
+    /// Extract the packed application icon into `dest_dir`
+    /// (created if needed), hash-verified. Returns the icon file
+    /// path, or `None` when the package carries no icon. The
+    /// coordinator hands this to the front ends as the window icon.
+    pub fn extract_icon(&mut self, dest_dir: &Path) -> Result<Option<PathBuf>> {
+        let Some(icon) = self.manifest.icon.clone() else {
+            return Ok(None);
+        };
+        let data = self.read_file(&icon.file)?;
+        std::fs::create_dir_all(dest_dir)?;
+        let target = dest_dir.join(&icon.file.path);
+        std::fs::write(&target, &data)?;
+        Ok(Some(target))
     }
 
     /// Extract the packed front end into `dest_dir` (created if needed),

@@ -33,10 +33,19 @@
     <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
     <SelfContained>false</SelfContained>
 
-    <!-- 产物是整目录，不做单文件/裁剪：WinUI XAML 与反射场景下裁剪不安全，
-         单文件也会和 unpackaged 的文件布局打架。 -->
+    <!-- 产物是整目录，不做单文件（与 unpackaged 文件布局冲突）。
+         发布裁剪开 partial：只裁标记为可裁剪的库（Windows SDK /
+         WinUI 投影占发布目录绝大部分），应用本体不裁。协议序列化
+         已改手写 JsonObject，不依赖反射。GUI 自动化全程覆盖裁剪后
+         的前端，裁坏了 CI 会红。 -->
     <PublishSingleFile>false</PublishSingleFile>
-    <PublishTrimmed>false</PublishTrimmed>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <!-- 发布目录不带 PDB：安装包里用不上，纯占体积。 -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <!-- 卫星资源只留中英，与界面文案口径一致。 -->
+    <SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>
 
     <Nullable>enable</Nullable>
     <!-- 协议字段多为可缺省，靠运行时容错解析；警告不升级为错误，

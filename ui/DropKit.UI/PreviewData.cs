@@ -67,6 +67,27 @@ public static class PreviewData
             // 2 MiB 基础文件，预览里能验证「已选占用」含基础文件的口径。
             InstallSizeBytes = 137UL * 1024 * 512,
             MinProgressMs = 4000,
+            CustomPages = new[]
+            {
+                new CustomPageInfo
+                {
+                    Id = "extras",
+                    Kind = "checkbox",
+                    Title = isChinese ? "可选内容" : "Optional Content",
+                    Body = isChinese
+                        ? "选择要安装的附加内容。"
+                        : "Choose the extra content to install.",
+                    Options = new[]
+                    {
+                        new CustomPageOptionInfo
+                        {
+                            Id = "docs",
+                            Label = isChinese ? "说明文档" : "Documentation",
+                            Default = true,
+                        },
+                    },
+                },
+            },
             DefaultDir = Path.Combine(programFiles, appName),
             Strings = null,
         };

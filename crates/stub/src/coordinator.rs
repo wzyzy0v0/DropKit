@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use engine::config::{ShortcutLocation, UiMode};
 use engine::protocol::{
     coordinator_capabilities, init_message_with_capabilities, negotiate_capabilities, pipe_name,
-    random_hex, uninstall_init_message, Inbound, Outbound,
+    random_hex, set_init_icon_path, uninstall_init_message, Inbound, Outbound,
 };
 use engine::{resolve_install_dir, ExitCode, InstalledState, InstallerArgs, Package, Platform};
 use windows::Win32::Foundation::HANDLE;
@@ -142,7 +142,7 @@ pub fn run_gui(
         }
     }
 
-    run_fallback(&package, args, &default_dir, &mode, logger)
+    run_fallback(&mut package, args, &default_dir, &mode, logger)
 }
 
 enum WinuiOutcome {
@@ -199,6 +199,10 @@ fn run_winui(
             return WinuiOutcome::Fallback(format!("extract front end: {e}"));
         }
     };
+
+    // Application icon for the front-end window/taskbar; extracted
+    // next to the front end and handed over in init.app.icon_path.
+    let icon_path = package.extract_icon(&temp_root).ok().flatten();
 
     let frontend_pipe = pipe_name(&suffix, false);
     let mut conn = match PipeConn::create_server(&frontend_pipe) {
@@ -272,6 +276,9 @@ fn run_winui(
         }
     };
     apply_component_preselection(&mut init, args);
+    if let Some(icon_path) = &icon_path {
+        set_init_icon_path(&mut init, icon_path);
+    }
     if conn.write_line(&init.to_json_line()).is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -337,7 +344,7 @@ fn apply_component_preselection(init: &mut Outbound, args: &InstallerArgs) {
 }
 
 fn run_fallback(
-    package: &Package,
+    package: &mut Package,
     args: &InstallerArgs,
     default_dir: &Path,
     mode: &GuiMode,
@@ -355,19 +362,30 @@ fn run_fallback(
         }
     };
     apply_component_preselection(&mut init, args);
-    let (components, license_text, install_size_bytes) = match &init {
+    let (components, license_text, install_size_bytes, custom_pages) = match &init {
         Outbound::Init {
             components,
             license_text,
             install_size_bytes,
+            custom_pages,
             ..
         } => (
             components.clone(),
             license_text.clone(),
             *install_size_bytes,
+            // Custom pages only in the install wizard.
+            if mode.is_uninstall() {
+                Vec::new()
+            } else {
+                custom_pages.clone()
+            },
         ),
         _ => unreachable!(),
     };
+    // Application icon for the fallback window/taskbar and header
+    // tile; the temp directory lives until the wizard exits.
+    let icon_temp = std::env::temp_dir().join("DropKit").join(random_hex(8));
+    let icon_path = package.extract_icon(&icon_temp).ok().flatten();
     let (app_name, version, publisher) = match mode {
         GuiMode::Uninstall { state, .. } => (
             state.name.clone(),
@@ -400,6 +418,8 @@ fn run_fallback(
             .iter()
             .any(|s| s.location == ShortcutLocation::StartMenu),
         min_progress_ms: spec.ui.min_progress_ms,
+        custom_pages,
+        icon_path,
         mode: if mode.is_uninstall() {
             WizardMode::Uninstall
         } else {
@@ -437,6 +457,7 @@ fn run_fallback(
         }),
     );
     logger.log(&format!("fallback wizard exited with code {code}"));
+    let _ = std::fs::remove_dir_all(&icon_temp);
     code
 }
 

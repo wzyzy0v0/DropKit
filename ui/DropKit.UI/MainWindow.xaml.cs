@@ -25,8 +25,9 @@ namespace DropKit.UI;
 
 /// <summary>
 /// 安装向导主窗口：欢迎 -> 许可协议 -> 组件 ->（自定义页）-> 安装目录
-/// -> 进度 -> 完成。自定义页来自 init.custom_pages（kind=info），
-/// 在组件页之后依次插入；没有时流程与原来完全一致。
+/// -> 进度 -> 完成。自定义页来自 init.custom_pages（info / text /
+/// checkbox / radio），在组件页之后依次插入，答案随 install 回传；
+/// 没有时流程与原来完全一致。
 ///
 /// 进程模型（docs/前端协议.md）：本进程不提权，只经命名管道和协调进程
 /// 通信；写 Program Files / 注册表的是协调进程拉起的提权 worker。
@@ -87,6 +88,10 @@ public sealed partial class MainWindow : Window
     /// 顺序与 init.custom_pages 一致。为空时向导流程与原来完全一致。</summary>
     private List<CustomPageInfo> _customPages = new();
     private int _customPageIndex;
+
+    /// <summary>自定义页答案（页 id -> string 或 string[]），
+    /// LoadInit 时按页默认值预填，逐页离开时从控件读回。</summary>
+    private readonly Dictionary<string, object> _answers = new();
 
     private Strings _strings;
     private InitData? _init;
@@ -242,6 +247,39 @@ public sealed partial class MainWindow : Window
 
         LogoImage.Visibility = Visibility.Collapsed;
         TitleBarIcon.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>应用图标（init.app.icon_path）：.ico 设窗口/任务栏
+    /// 图标，头部与标题栏图换成应用图标。失败保持默认 logo。</summary>
+    private void ApplyAppIcon(string iconPath)
+    {
+        if (string.IsNullOrWhiteSpace(iconPath) || !File.Exists(iconPath))
+        {
+            return;
+        }
+        try
+        {
+            if (iconPath.EndsWith(".ico", StringComparison.OrdinalIgnoreCase))
+            {
+                AppWindow.SetIcon(iconPath);
+            }
+        }
+        catch
+        {
+            // 窗口图标设置失败不挡安装流程。
+        }
+        try
+        {
+            var image = new BitmapImage(new Uri(iconPath));
+            LogoImage.Source = image;
+            LogoImage.Visibility = Visibility.Visible;
+            TitleBarIcon.Source = image;
+            TitleBarIcon.Visibility = Visibility.Visible;
+        }
+        catch
+        {
+            // 图标解码失败保持默认 logo。
+        }
     }
 
     // ---------- 头部横向步骤指示 ----------
@@ -667,6 +705,26 @@ public sealed partial class MainWindow : Window
         BuildSteps(); // 步骤数按模式（安装六步 / 卸载三步）
         _customPages = FilterCustomPages(data);
         _customPageIndex = 0;
+        _answers.Clear();
+        foreach (var page in _customPages)
+        {
+            switch (page.Kind)
+            {
+                case "text":
+                    _answers[page.Id] = page.DefaultValue;
+                    break;
+                case "checkbox":
+                    _answers[page.Id] = page.Options
+                        .Where(o => o.Default).Select(o => o.Id).ToArray();
+                    break;
+                case "radio":
+                    _answers[page.Id] = page.DefaultValue.Length > 0
+                        ? page.DefaultValue
+                        : page.Options.FirstOrDefault(o => o.Default)?.Id ?? "";
+                    break;
+            }
+        }
+        ApplyAppIcon(data.App.IconPath);
         ApplyStrings();
         BuildComponentList(data);
         LicenseTextBox.Text = string.IsNullOrWhiteSpace(data.LicenseText)
@@ -974,8 +1032,9 @@ public sealed partial class MainWindow : Window
         return data.CustomPages.Where(page => page.IsSupportedKind).ToList();
     }
 
-    /// <summary>显示第 index 张自定义页（共用 CustomPage 容器填标题/正文）。
-    /// 标题为空时退到页 id，避免出现无标题空页；正文原样显示。</summary>
+    /// <summary>显示第 index 张自定义页：标题/正文 + 按 kind 生成
+    /// 控件（text 输入框、checkbox 多选、radio 单选），初值取已存
+    /// 答案。标题为空时退到页 id。</summary>
     private void ShowCustomPage(int index)
     {
         if (index < 0 || index >= _customPages.Count)
@@ -988,7 +1047,169 @@ public sealed partial class MainWindow : Window
         var page = _customPages[index];
         CustomPageTitle.Text = string.IsNullOrWhiteSpace(page.Title) ? page.Id : page.Title;
         CustomPageBody.Text = page.Body;
+        CustomPageBody.Visibility = VisibleIf(page.Body.Length > 0);
+        CustomFieldsPanel.Children.Clear();
+        _answers.TryGetValue(page.Id, out var answer);
+        switch (page.Kind)
+        {
+            case "text":
+            {
+                var box = new TextBox
+                {
+                    Text = answer as string ?? page.DefaultValue,
+                    PlaceholderText = page.Placeholder,
+                    Height = 36,
+                };
+                AutomationProperties.SetAutomationId(box, "CustomTextBox");
+                box.TextChanged += (_, _) => UpdateFooterState();
+                CustomFieldsPanel.Children.Add(box);
+                break;
+            }
+            case "checkbox":
+            case "radio":
+            {
+                foreach (var option in page.Options)
+                {
+                    var label = string.IsNullOrWhiteSpace(option.Label)
+                        ? option.Id
+                        : option.Label;
+                    FrameworkElement control;
+                    if (page.Kind == "checkbox")
+                    {
+                        var check = new CheckBox
+                        {
+                            Content = label,
+                            IsChecked = answer is string[] choices
+                                ? choices.Contains(option.Id)
+                                : option.Default,
+                            MinWidth = 0,
+                        };
+                        AutomationProperties.SetAutomationId(
+                            check, $"CustomOption_{option.Id}");
+                        control = check;
+                    }
+                    else
+                    {
+                        var radio = new RadioButton
+                        {
+                            Content = label,
+                            GroupName = $"custom-{page.Id}",
+                            IsChecked = answer is string choice
+                                ? choice == option.Id
+                                : page.DefaultValue == option.Id || option.Default,
+                            MinWidth = 0,
+                        };
+                        AutomationProperties.SetAutomationId(
+                            radio, $"CustomOption_{option.Id}");
+                        radio.Checked += (_, _) => UpdateFooterState();
+                        control = radio;
+                    }
+                    if (string.IsNullOrWhiteSpace(option.Description))
+                    {
+                        CustomFieldsPanel.Children.Add(control);
+                    }
+                    else
+                    {
+                        var stack = new StackPanel { Spacing = 2 };
+                        stack.Children.Add(control);
+                        stack.Children.Add(new TextBlock
+                        {
+                            Text = option.Description,
+                            Margin = new Thickness(28, 0, 0, 0),
+                            Style = (Style)Application.Current.Resources["SecondaryTextStyle"],
+                        });
+                        CustomFieldsPanel.Children.Add(stack);
+                    }
+                }
+                break;
+            }
+        }
         ShowPage(WizardPage.Custom);
+    }
+
+    /// <summary>离开当前自定义页前把控件值读回 _answers。</summary>
+    private void CaptureCustomAnswer()
+    {
+        if (_page != WizardPage.Custom
+            || _customPageIndex < 0
+            || _customPageIndex >= _customPages.Count)
+        {
+            return;
+        }
+        var page = _customPages[_customPageIndex];
+        switch (page.Kind)
+        {
+            case "text":
+                if (FindCustomControl<TextBox>("CustomTextBox") is { } box)
+                {
+                    _answers[page.Id] = box.Text.Trim();
+                }
+                break;
+            case "checkbox":
+                _answers[page.Id] = page.Options
+                    .Where(o => FindCustomControl<CheckBox>($"CustomOption_{o.Id}")
+                        is { IsChecked: true })
+                    .Select(o => o.Id)
+                    .ToArray();
+                break;
+            case "radio":
+                _answers[page.Id] = page.Options
+                    .FirstOrDefault(o => FindCustomControl<RadioButton>(
+                        $"CustomOption_{o.Id}") is { IsChecked: true })?.Id ?? "";
+                break;
+        }
+    }
+
+    private T? FindCustomControl<T>(string automationId) where T : FrameworkElement
+    {
+        foreach (var child in CustomFieldsPanel.Children)
+        {
+            if (child is T direct
+                && AutomationProperties.GetAutomationId(direct) == automationId)
+            {
+                return direct;
+            }
+            if (child is StackPanel stack)
+            {
+                foreach (var inner in stack.Children)
+                {
+                    if (inner is T nested
+                        && AutomationProperties.GetAutomationId(nested) == automationId)
+                    {
+                        return nested;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>当前自定义页的必填项是否已满足（决定下一步可用）。</summary>
+    private bool CustomPageSatisfied()
+    {
+        if (_page != WizardPage.Custom
+            || _customPageIndex < 0
+            || _customPageIndex >= _customPages.Count)
+        {
+            return true;
+        }
+        var page = _customPages[_customPageIndex];
+        if (!page.Required)
+        {
+            return true;
+        }
+        return page.Kind switch
+        {
+            "text" => FindCustomControl<TextBox>("CustomTextBox") is { } box
+                && box.Text.Trim().Length > 0,
+            "radio" => page.Options.Any(o =>
+                FindCustomControl<RadioButton>($"CustomOption_{o.Id}")
+                    is { IsChecked: true }),
+            "checkbox" => page.Options.Any(o =>
+                FindCustomControl<CheckBox>($"CustomOption_{o.Id}")
+                    is { IsChecked: true }),
+            _ => true,
+        };
     }
 
     // ---------- 页面切换与页脚状态 ----------
@@ -1039,8 +1260,8 @@ public sealed partial class MainWindow : Window
         CancelButton.Visibility = VisibleIf(
             _page is not WizardPage.Progress and not WizardPage.Result);
 
-        NextButton.IsEnabled = _page != WizardPage.License
-            || AgreeCheckBox.IsChecked == true;
+        NextButton.IsEnabled = (_page != WizardPage.License
+            || AgreeCheckBox.IsChecked == true) && CustomPageSatisfied();
         InstallButton.IsEnabled = IsValidInstallDir(DirTextBox.Text);
         DirErrorText.Visibility = VisibleIf(
             _page == WizardPage.Directory && !IsValidInstallDir(DirTextBox.Text));
@@ -1095,6 +1316,7 @@ public sealed partial class MainWindow : Window
                 }
                 break;
             case WizardPage.Custom:
+                CaptureCustomAnswer();
                 if (_customPageIndex + 1 < _customPages.Count)
                 {
                     ShowCustomPage(_customPageIndex + 1);
@@ -1118,6 +1340,7 @@ public sealed partial class MainWindow : Window
                 ShowPage(WizardPage.License);
                 break;
             case WizardPage.Custom:
+                CaptureCustomAnswer();
                 if (_customPageIndex > 0)
                 {
                     ShowCustomPage(_customPageIndex - 1);
@@ -1185,6 +1408,7 @@ public sealed partial class MainWindow : Window
                 .ToList(),
             DesktopShortcut = DesktopShortcutCheckBox.IsChecked == true,
             StartMenuShortcut = StartMenuShortcutCheckBox.IsChecked == true,
+            Answers = new Dictionary<string, object>(_answers),
         };
 
         _installing = true;

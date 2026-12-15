@@ -28,12 +28,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use engine::protocol::{InitComponent, InstallRequest, Outbound};
+use engine::config::AnswerValue;
+use engine::protocol::{CustomPage, InitComponent, InstallRequest, Outbound};
 use windows::core::{PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HICON, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW,
@@ -93,6 +94,13 @@ const IDC_SHORTCUT_LABEL: i32 = 1073;
 const IDC_COMPONENTS_EMPTY: i32 = 1074;
 const IDC_FOOTER_NOTE: i32 = 1075;
 const IDC_KEEP_DATA: i32 = 1076;
+const IDC_CUSTOM_BODY: i32 = 1077;
+const IDC_CUSTOM_TEXT: i32 = 1078;
+/// Custom-page option rows: IDC_CUSTOM_OPTION_BASE + index
+/// (descriptions at IDC_CUSTOM_DESC_BASE + index).
+pub const IDC_CUSTOM_OPTION_BASE: i32 = 1300;
+const IDC_CUSTOM_DESC_BASE: i32 = 1310;
+const MAX_CUSTOM_OPTIONS: usize = 6;
 const IDC_COMPONENT_DESC_BASE: i32 = 1200;
 const IDC_COMPONENT_SIZE_BASE: i32 = 1250;
 pub const IDC_COMPONENT_BASE: i32 = 1100;
@@ -150,6 +158,9 @@ enum Page {
     Welcome,
     License,
     Components,
+    /// Custom pages (`[[ui.pages]]`), one container reused per
+    /// page; `State::custom_index` says which.
+    Custom,
     Directory,
     Installing,
     Done,
@@ -160,7 +171,7 @@ impl Page {
         match self {
             Page::Welcome => 0,
             Page::License => 1,
-            Page::Components => 2,
+            Page::Components | Page::Custom => 2,
             Page::Directory => 3,
             Page::Installing => 4,
             Page::Done => 5,
@@ -190,6 +201,10 @@ pub struct WizardData {
     /// Minimum progress-page display time (config
     /// `[ui] min_progress_ms`); 0 disables. Presentation only.
     pub min_progress_ms: u32,
+    /// Custom wizard pages in declaration order (install only).
+    pub custom_pages: Vec<CustomPage>,
+    /// Extracted application icon file, when the package has one.
+    pub icon_path: Option<PathBuf>,
     pub mode: WizardMode,
 }
 
@@ -543,6 +558,10 @@ struct State {
     // under a second on small packages, so the displayed percent
     // sweeps toward the real target capped by elapsed/min_progress_ms
     // and the done page waits for both. Install itself never waits.
+    custom_index: usize,
+    answers: BTreeMap<String, AnswerValue>,
+    icon_big: HICON,
+    icon_small: HICON,
     progress_start: Option<std::time::Instant>,
     display_percent: f64,
     target_percent: u8,
@@ -750,6 +769,18 @@ impl State {
             Page::Welcome => self.fill(&self.s("welcome_title"), ""),
             Page::License => self.s("license_title"),
             Page::Components => self.s("components_title"),
+            Page::Custom => self
+                .data
+                .custom_pages
+                .get(self.custom_index)
+                .map(|page| {
+                    if page.title.is_empty() {
+                        page.id.clone()
+                    } else {
+                        page.title.clone()
+                    }
+                })
+                .unwrap_or_default(),
             Page::Directory => self.s("dir_title"),
             Page::Installing if uninstall => self.s("uninstalling_title"),
             Page::Installing => self.s("installing_title"),
@@ -850,7 +881,23 @@ impl State {
                 }
             }
             Page::License => self.show_page(Page::Components),
-            Page::Components => self.show_page(Page::Directory),
+            Page::Components => {
+                if self.data.custom_pages.is_empty() {
+                    self.show_page(Page::Directory);
+                } else {
+                    self.show_custom_page(0);
+                }
+            }
+            Page::Custom => {
+                if !self.capture_custom_answer(true) {
+                    return;
+                }
+                if self.custom_index + 1 < self.data.custom_pages.len() {
+                    self.show_custom_page(self.custom_index + 1);
+                } else {
+                    self.show_page(Page::Directory);
+                }
+            }
             Page::Directory => self.start_install(),
             Page::Installing => {}
             Page::Done => {
@@ -870,9 +917,192 @@ impl State {
                     self.show_page(Page::Welcome);
                 }
             }
-            Page::Directory => self.show_page(Page::Components),
+            Page::Custom => {
+                self.capture_custom_answer(false);
+                if self.custom_index > 0 {
+                    self.show_custom_page(self.custom_index - 1);
+                } else {
+                    self.show_page(Page::Components);
+                }
+            }
+            Page::Directory => {
+                if self.data.custom_pages.is_empty() {
+                    self.show_page(Page::Components);
+                } else {
+                    self.show_custom_page(self.data.custom_pages.len() - 1);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Show custom page `index`, filling the shared controls from
+    /// the page declaration and any answer already given.
+    fn show_custom_page(&mut self, index: usize) {
+        let Some(page) = self.data.custom_pages.get(index).cloned() else {
+            self.show_page(Page::Directory);
+            return;
+        };
+        self.custom_index = index;
+        set_text(self.control(IDC_CUSTOM_BODY), &page.body);
+        let answer = self.answers.get(&page.id).cloned();
+        if page.kind == "text" {
+            let value = match &answer {
+                Some(AnswerValue::Text(text)) => text.clone(),
+                _ => page.default_value.clone(),
+            };
+            set_text(self.control(IDC_CUSTOM_TEXT), &value);
+        }
+        for i in 0..MAX_CUSTOM_OPTIONS {
+            let option = page.options.get(i);
+            let control = self.control(IDC_CUSTOM_OPTION_BASE + i as i32);
+            let desc = self.control(IDC_CUSTOM_DESC_BASE + i as i32);
+            if let Some(option) = option {
+                set_text(control, &option.label);
+                set_text(desc, &option.description);
+                // Checkbox and radio rows share controls; swap the
+                // button style per page kind. The first radio
+                // starts the group so arrow keys move within it.
+                unsafe {
+                    let style = GetWindowLongPtrW(control, GWL_STYLE);
+                    let kind_bits = if page.kind == "radio" {
+                        BS_AUTORADIOBUTTON as isize
+                    } else {
+                        BS_AUTOCHECKBOX as isize
+                    };
+                    let group = if page.kind == "radio" && i == 0 {
+                        WS_GROUP.0 as isize
+                    } else {
+                        0
+                    };
+                    SetWindowLongPtrW(
+                        control,
+                        GWL_STYLE,
+                        (style & !0x0f & !(WS_GROUP.0 as isize)) | kind_bits | group,
+                    );
+                }
+                let checked = match (&page.kind[..], &answer) {
+                    ("checkbox", Some(AnswerValue::Choices(choices))) => {
+                        choices.contains(&option.id)
+                    }
+                    ("radio", Some(AnswerValue::Text(choice))) => choice == &option.id,
+                    ("checkbox", _) => option.default,
+                    ("radio", _) => page.default_value == option.id || option.default,
+                    _ => false,
+                };
+                set_checked(control, checked);
+            }
+        }
+        self.show_page(Page::Custom);
+        // show_page shows every Custom control; hide the rows this
+        // page does not use.
+        unsafe {
+            let _ = ShowWindow(
+                self.control(IDC_CUSTOM_TEXT),
+                if page.kind == "text" {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
+            // Rows share the card space under the body text;
+            // descriptions only fit when rows are tall enough.
+            let count = page.options.len().max(1) as i32;
+            let row_h = ((CONTENT_BOTTOM - (CONTENT_TOP + 52)) / count).clamp(24, 38);
+            for i in 0..MAX_CUSTOM_OPTIONS {
+                let y = CONTENT_TOP + 52 + i as i32 * row_h;
+                let _ = SetWindowPos(
+                    self.control(IDC_CUSTOM_OPTION_BASE + i as i32),
+                    HWND::default(),
+                    INNER_X,
+                    y,
+                    INNER_W,
+                    22,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    self.control(IDC_CUSTOM_DESC_BASE + i as i32),
+                    HWND::default(),
+                    INNER_X + 24,
+                    y + 22,
+                    INNER_W - 24,
+                    16,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let visible = page.options.get(i).is_some()
+                    && matches!(page.kind.as_str(), "checkbox" | "radio");
+                let _ = ShowWindow(
+                    self.control(IDC_CUSTOM_OPTION_BASE + i as i32),
+                    if visible { SW_SHOW } else { SW_HIDE },
+                );
+                let has_desc = visible
+                    && row_h >= 36
+                    && page
+                        .options
+                        .get(i)
+                        .map(|o| !o.description.is_empty())
+                        .unwrap_or(false);
+                let _ = ShowWindow(
+                    self.control(IDC_CUSTOM_DESC_BASE + i as i32),
+                    if has_desc { SW_SHOW } else { SW_HIDE },
+                );
+            }
+        }
+    }
+
+    /// Read the current custom page's controls into `answers`.
+    /// With `validate`, a required text/radio page without an
+    /// answer shows a message and returns false (stay on page).
+    fn capture_custom_answer(&mut self, validate: bool) -> bool {
+        let Some(page) = self.data.custom_pages.get(self.custom_index).cloned() else {
+            return true;
+        };
+        let answer = match page.kind.as_str() {
+            "text" => AnswerValue::Text(text_of(self.control(IDC_CUSTOM_TEXT)).trim().to_string()),
+            "checkbox" => AnswerValue::Choices(
+                page.options
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| is_checked(self.control(IDC_CUSTOM_OPTION_BASE + *i as i32)))
+                    .map(|(_, option)| option.id.clone())
+                    .collect(),
+            ),
+            "radio" => AnswerValue::Text(
+                page.options
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| is_checked(self.control(IDC_CUSTOM_OPTION_BASE + *i as i32)))
+                    .map(|(_, option)| option.id.clone())
+                    .unwrap_or_default(),
+            ),
+            _ => return true, // info pages carry no answer
+        };
+        if validate && page.required {
+            let satisfied = match &answer {
+                AnswerValue::Text(text) => !text.trim().is_empty(),
+                AnswerValue::Choices(choices) => !choices.is_empty(),
+            };
+            if !satisfied {
+                let msg = if self.zh() {
+                    "这一页需要填写后才能继续。"
+                } else {
+                    "This page needs an answer before continuing."
+                };
+                let msg_w = wide(msg);
+                let title_w = wide(&self.data.app_name);
+                unsafe {
+                    MessageBoxW(
+                        self.main,
+                        PCWSTR(msg_w.as_ptr()),
+                        PCWSTR(title_w.as_ptr()),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+                return false;
+            }
+        }
+        self.answers.insert(page.id.clone(), answer);
+        true
     }
 
     fn cancel(&mut self) {
@@ -955,6 +1185,7 @@ impl State {
             start_menu_shortcut: self.data.has_start_menu_shortcut
                 && is_checked(self.control(IDC_START_MENU_SHORTCUT)),
             allow_downgrade: false, // coordinator fills this in
+            answers: self.answers.clone(),
         };
         self.start_work(WizardRequest::Install(request));
     }
@@ -1622,6 +1853,66 @@ fn create_controls(state: &mut State) {
         let _ = EnableWindow(start_menu, state.data.has_start_menu_shortcut);
     }
 
+    // Custom pages: body text, a text field and up to
+    // MAX_CUSTOM_OPTIONS option rows, shared by every page and
+    // filled in show_custom_page.
+    create_control(
+        state,
+        Some(Page::Custom),
+        "STATIC",
+        "",
+        WINDOW_STYLE(0),
+        FontKind::Body,
+        INNER_X,
+        CONTENT_TOP,
+        INNER_W,
+        44,
+        IDC_CUSTOM_BODY,
+    );
+    let custom_text = create_control(
+        state,
+        Some(Page::Custom),
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP,
+        FontKind::Body,
+        INNER_X,
+        CONTENT_TOP + 56,
+        INNER_W,
+        34,
+        IDC_CUSTOM_TEXT,
+    );
+    set_edit_margins(custom_text, 8);
+    for i in 0..MAX_CUSTOM_OPTIONS {
+        let y = CONTENT_TOP + 52 + i as i32 * 34;
+        create_control(
+            state,
+            Some(Page::Custom),
+            "BUTTON",
+            "",
+            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            FontKind::Body,
+            INNER_X,
+            y,
+            INNER_W,
+            22,
+            IDC_CUSTOM_OPTION_BASE + i as i32,
+        );
+        create_control(
+            state,
+            Some(Page::Custom),
+            "STATIC",
+            "",
+            WINDOW_STYLE(0),
+            FontKind::Small,
+            INNER_X + 24,
+            y + 22,
+            INNER_W - 24,
+            16,
+            IDC_CUSTOM_DESC_BASE + i as i32,
+        );
+    }
+
     // Directory: label, path field + browse, size and note below a
     // divider paint() draws inside the card.
     let dir_label = if state.zh() {
@@ -1880,7 +2171,7 @@ fn create_controls(state: &mut State) {
 fn layout_footer(state: &State, page: Page) {
     let items: &[(i32, i32)] = match page {
         Page::Welcome => &[(IDC_CANCEL, CANCEL_W), (IDC_NEXT, PRIMARY_W)],
-        Page::License | Page::Components | Page::Directory => &[
+        Page::License | Page::Components | Page::Custom | Page::Directory => &[
             (IDC_CANCEL, CANCEL_W),
             (IDC_BACK, SECONDARY_W),
             (IDC_NEXT, PRIMARY_W),
@@ -1933,6 +2224,24 @@ fn draw_card(state: &State, dc: HDC, x: i32, y: i32, w: i32, h: i32) {
 /// Header app tile: Azure rounded square with a white linear
 /// download glyph (Segoe MDL2 Assets), centred above the app name.
 fn draw_header_tile(state: &State, dc: HDC) {
+    // Application icon when the package carries one; the Azure
+    // download tile is the no-icon default.
+    if !state.icon_big.is_invalid() {
+        unsafe {
+            let _ = DrawIconEx(
+                dc,
+                TILE_X,
+                TILE_Y,
+                state.icon_big,
+                TILE_SIZE,
+                TILE_SIZE,
+                0,
+                HBRUSH::default(),
+                DI_NORMAL,
+            );
+        }
+        return;
+    }
     unsafe {
         let pen = CreatePen(PS_SOLID, 1, state.theme.accent);
         let old_brush = SelectObject(dc, state.theme.accent_brush);
@@ -2151,54 +2460,62 @@ fn ctl_color(state: &State, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let id = unsafe { GetDlgCtrlID(hwnd) };
     let theme = &state.theme;
 
-    let (brush, text_color, bk) =
-        if id == IDC_DIR_EDIT || id == IDC_LICENSE_EDIT || id == IDC_LOG_EDIT {
-            (theme.edit_brush, theme.text, theme.edit)
-        } else if id == IDC_HEADER_APP {
-            (theme.bg_brush, theme.text, theme.bg)
-        } else if id == IDC_HEADER_META || id == IDC_FOOTER_NOTE {
-            (theme.bg_brush, theme.muted, theme.bg)
-        } else if (IDC_STEP_LABEL_BASE..IDC_STEP_LABEL_BASE + 6).contains(&id) {
-            let step = (id - IDC_STEP_LABEL_BASE) as usize;
-            let current = state.current_step();
-            let colour = if step == current {
-                theme.accent_text
-            } else if step < current {
-                theme.text
-            } else {
-                theme.muted
-            };
-            (theme.bg_brush, colour, theme.bg)
-        } else if id == IDC_PERCENT {
-            (theme.card_brush, theme.accent_text, theme.card)
-        } else if id == IDC_DONE_ICON {
-            let colour = if state.done_success {
-                theme.accent_text
-            } else {
-                theme.error
-            };
-            (theme.card_brush, colour, theme.card)
-        } else if id == IDC_SUBTITLE
-            || (IDC_INFO_LABEL_BASE..IDC_INFO_LABEL_BASE + 4).contains(&id)
-            || (IDC_COMPONENT_DESC_BASE..IDC_COMPONENT_DESC_BASE + MAX_COMPONENT_ROWS as i32)
-                .contains(&id)
-            || (IDC_COMPONENT_SIZE_BASE..IDC_COMPONENT_SIZE_BASE + MAX_COMPONENT_ROWS as i32)
-                .contains(&id)
-            || id == IDC_DIR_LABEL
-            || id == IDC_DIR_NOTE
-        {
-            (theme.card_brush, theme.muted, theme.card)
+    let (brush, text_color, bk) = if id == IDC_DIR_EDIT
+        || id == IDC_LICENSE_EDIT
+        || id == IDC_LOG_EDIT
+        || id == IDC_CUSTOM_TEXT
+    {
+        (theme.edit_brush, theme.text, theme.edit)
+    } else if id == IDC_HEADER_APP {
+        (theme.bg_brush, theme.text, theme.bg)
+    } else if id == IDC_HEADER_META || id == IDC_FOOTER_NOTE {
+        (theme.bg_brush, theme.muted, theme.bg)
+    } else if (IDC_STEP_LABEL_BASE..IDC_STEP_LABEL_BASE + 6).contains(&id) {
+        let step = (id - IDC_STEP_LABEL_BASE) as usize;
+        let current = state.current_step();
+        let colour = if step == current {
+            theme.accent_text
+        } else if step < current {
+            theme.text
         } else {
-            // Everything else lives inside the card; disabled checkboxes
-            // read as muted.
-            let disabled = !unsafe { IsWindowEnabled(hwnd) }.as_bool();
-            let colour = if disabled { theme.muted } else { theme.text };
-            (theme.card_brush, colour, theme.card)
+            theme.muted
         };
+        (theme.bg_brush, colour, theme.bg)
+    } else if id == IDC_PERCENT {
+        (theme.card_brush, theme.accent_text, theme.card)
+    } else if id == IDC_DONE_ICON {
+        let colour = if state.done_success {
+            theme.accent_text
+        } else {
+            theme.error
+        };
+        (theme.card_brush, colour, theme.card)
+    } else if id == IDC_SUBTITLE
+        || (IDC_INFO_LABEL_BASE..IDC_INFO_LABEL_BASE + 4).contains(&id)
+        || (IDC_COMPONENT_DESC_BASE..IDC_COMPONENT_DESC_BASE + MAX_COMPONENT_ROWS as i32)
+            .contains(&id)
+        || (IDC_COMPONENT_SIZE_BASE..IDC_COMPONENT_SIZE_BASE + MAX_COMPONENT_ROWS as i32)
+            .contains(&id)
+        || (IDC_CUSTOM_DESC_BASE..IDC_CUSTOM_DESC_BASE + MAX_CUSTOM_OPTIONS as i32).contains(&id)
+        || id == IDC_DIR_LABEL
+        || id == IDC_DIR_NOTE
+    {
+        (theme.card_brush, theme.muted, theme.card)
+    } else {
+        // Everything else lives inside the card; disabled checkboxes
+        // read as muted.
+        let disabled = !unsafe { IsWindowEnabled(hwnd) }.as_bool();
+        let colour = if disabled { theme.muted } else { theme.text };
+        (theme.card_brush, colour, theme.card)
+    };
 
     unsafe {
         SetTextColor(dc, text_color);
-        if id == IDC_DIR_EDIT || id == IDC_LICENSE_EDIT || id == IDC_LOG_EDIT {
+        if id == IDC_DIR_EDIT
+            || id == IDC_LICENSE_EDIT
+            || id == IDC_LOG_EDIT
+            || id == IDC_CUSTOM_TEXT
+        {
             SetBkColor(dc, bk);
             SetBkMode(dc, OPAQUE);
         } else {
@@ -2402,6 +2719,12 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 (*ptr).fonts.cleanup();
                 (*ptr).theme.cleanup();
+                if !(*ptr).icon_big.is_invalid() {
+                    let _ = DestroyIcon((*ptr).icon_big);
+                }
+                if !(*ptr).icon_small.is_invalid() {
+                    let _ = DestroyIcon((*ptr).icon_small);
+                }
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -2462,6 +2785,73 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
         };
         let _ = InitCommonControlsEx(&icc);
 
+        // Pre-fill answers from page defaults; show_custom_page
+        // reads them back so back/next preserves edits.
+        let mut answers: BTreeMap<String, AnswerValue> = BTreeMap::new();
+        for page in &data.custom_pages {
+            match page.kind.as_str() {
+                "text" => {
+                    answers.insert(
+                        page.id.clone(),
+                        AnswerValue::Text(page.default_value.clone()),
+                    );
+                }
+                "checkbox" => {
+                    answers.insert(
+                        page.id.clone(),
+                        AnswerValue::Choices(
+                            page.options
+                                .iter()
+                                .filter(|o| o.default)
+                                .map(|o| o.id.clone())
+                                .collect(),
+                        ),
+                    );
+                }
+                "radio" => {
+                    let selected = if !page.default_value.is_empty() {
+                        page.default_value.clone()
+                    } else {
+                        page.options
+                            .iter()
+                            .find(|o| o.default)
+                            .map(|o| o.id.clone())
+                            .unwrap_or_default()
+                    };
+                    answers.insert(page.id.clone(), AnswerValue::Text(selected));
+                }
+                _ => {}
+            }
+        }
+        // Window/taskbar icon from the extracted .ico. A .png icon
+        // cannot load through LoadImage; the PE icon (or default)
+        // stays for the window and the header tile.
+        let load_icon = |size: i32| -> HICON {
+            let Some(path) = &data.icon_path else {
+                return HICON::default();
+            };
+            if !path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("ico"))
+                .unwrap_or(false)
+            {
+                return HICON::default();
+            }
+            let path_w = wide(&path.to_string_lossy());
+            LoadImageW(
+                None,
+                PCWSTR(path_w.as_ptr()),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_LOADFROMFILE,
+            )
+            .map(|handle| HICON(handle.0))
+            .unwrap_or_default()
+        };
+        let icon_big = load_icon(48);
+        let icon_small = load_icon(16);
+
         let mut state = Box::new(State {
             data,
             theme: Theme::new(!apps_use_light_theme()),
@@ -2478,6 +2868,10 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
             done_success: false,
             installed_dir: String::new(),
             def_id: IDC_NEXT,
+            custom_index: 0,
+            answers,
+            icon_big,
+            icon_small,
             progress_start: None,
             display_percent: 0.0,
             target_percent: 0,
@@ -2494,6 +2888,7 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: state.theme.bg_brush,
+            hIcon: state.icon_big,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -2544,6 +2939,22 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
             }
         };
         apply_titlebar_theme(hwnd, &state.theme, !apps_use_light_theme());
+        if !state.icon_big.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(state.icon_big.0 as isize),
+            );
+        }
+        if !state.icon_small.is_invalid() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(state.icon_small.0 as isize),
+            );
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();

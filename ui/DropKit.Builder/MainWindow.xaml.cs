@@ -333,7 +333,7 @@ public sealed partial class MainWindow : Window
         var icon = IconBox.Text.Trim();
         if (!string.IsNullOrWhiteSpace(icon) && File.Exists(icon) &&
             (icon.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
-             icon.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)))
+             icon.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)))
         {
             try { PreviewIcon.Source = new BitmapImage(new Uri(icon)); } catch { }
         }
@@ -376,6 +376,10 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(MainExeBox.Text))
         {
             sb.AppendLine($"main_exe = {Q(MainExeBox.Text.Trim())}");
+        }
+        if (!string.IsNullOrWhiteSpace(IconBox.Text))
+        {
+            sb.AppendLine($"icon = {Q(Rel(IconBox.Text.Trim()))}");
         }
         sb.AppendLine();
         sb.AppendLine("[[components]]");
@@ -447,12 +451,6 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(LicenseBox.Text))
         {
             sb.AppendLine($"license = {Q(Rel(LicenseBox.Text.Trim()))}");
-        }
-        if (!string.IsNullOrWhiteSpace(IconBox.Text))
-        {
-            sb.AppendLine();
-            sb.AppendLine("[extensions]");
-            sb.AppendLine($"icon = {Q(Rel(IconBox.Text.Trim()))}");
         }
         return sb.ToString();
     }

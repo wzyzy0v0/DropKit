@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::config::{compare_versions, condition_matches, InstallerSpec};
+use crate::config::{
+    compare_versions, condition_matches, AnswerValue, CustomPageKind, InstallerSpec,
+};
 use crate::dependencies::{DependencyChecker, DependencyStatus, UnknownDependencyChecker};
 use crate::error::{Error, Result};
 use crate::hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
@@ -28,6 +30,9 @@ pub struct InstallOptions {
     /// config as written; `Some(false)` skips that location's shortcuts.
     pub desktop_shortcut: Option<bool>,
     pub start_menu_shortcut: Option<bool>,
+    /// Custom-page answers from the wizard. `None` (silent
+    /// installs) uses the page defaults from the config.
+    pub answers: Option<std::collections::BTreeMap<String, AnswerValue>>,
 }
 
 /// One progress update for wizard front ends. `percent` is monotonic
@@ -61,6 +66,7 @@ pub fn resolve_install_dir(
 fn selected_components(
     spec: &InstallerSpec,
     requested: &Option<Vec<String>>,
+    answers: &std::collections::BTreeMap<String, AnswerValue>,
 ) -> Result<HashSet<String>> {
     let known: HashSet<&str> = spec.components.iter().map(|c| c.id.as_str()).collect();
     let mut selected: HashSet<String> = match requested {
@@ -81,6 +87,41 @@ fn selected_components(
         }
         None => spec.default_components().into_iter().collect(),
     };
+    // Custom-page options linked to a component are authoritative
+    // for it: any selected linked option selects the component,
+    // none selected deselects it (required components stay, and a
+    // depends_on from another selected component can still pull
+    // it back in below).
+    for page in &spec.ui.pages {
+        let selected_options: Vec<&str> = match (page.kind, answers.get(&page.id)) {
+            (CustomPageKind::Checkbox, Some(AnswerValue::Choices(choices))) => {
+                choices.iter().map(|c| c.as_str()).collect()
+            }
+            (CustomPageKind::Radio, Some(AnswerValue::Text(choice))) if !choice.is_empty() => {
+                vec![choice.as_str()]
+            }
+            _ => continue,
+        };
+        let mut linked: Vec<&str> = Vec::new();
+        for option in &page.options {
+            if let Some(component) = &option.component {
+                if !linked.contains(&component.as_str()) {
+                    linked.push(component.as_str());
+                }
+            }
+        }
+        for component in linked {
+            let wanted = page.options.iter().any(|o| {
+                o.component.as_deref() == Some(component)
+                    && selected_options.contains(&o.id.as_str())
+            });
+            if wanted {
+                selected.insert(component.to_string());
+            } else {
+                selected.remove(component);
+            }
+        }
+    }
     for c in &spec.components {
         if c.required {
             selected.insert(c.id.clone());
@@ -275,7 +316,8 @@ pub fn install_with_hooks(
 ) -> Result<InstalledState> {
     let spec = package.manifest.spec.clone();
     let install_dir = resolve_install_dir(&spec, platform, options.dir_override.as_deref());
-    let selected = selected_components(&spec, &options.components)?;
+    let answers = spec.resolve_answers(options.answers.as_ref())?;
+    let selected = selected_components(&spec, &options.components, &answers)?;
 
     let existing = InstalledState::load(&install_dir);
     if let Some(old) = &existing {
@@ -352,6 +394,7 @@ pub fn install_with_hooks(
         &spec,
         &install_dir,
         &selected,
+        &answers,
         existing.as_ref(),
         options,
         &mut txn,
@@ -401,6 +444,7 @@ fn install_inner(
     spec: &InstallerSpec,
     install_dir: &Path,
     selected: &HashSet<String>,
+    answers: &std::collections::BTreeMap<String, AnswerValue>,
     existing: Option<&InstalledState>,
     options: &InstallOptions,
     txn: &mut Txn,
@@ -478,6 +522,37 @@ fn install_inner(
         }
         if !installed_files.iter().any(|f| f == "uninstall.exe") {
             installed_files.push("uninstall.exe".to_string());
+        }
+    }
+
+    // Application icon file for the uninstall DisplayIcon entry.
+    // It lives in .dropkit so uninstall/keep-user-data cleanup
+    // removes it with the rest of the state.
+    let mut display_icon = None;
+    if let Some(icon) = package.manifest.icon.clone() {
+        let data = package.read_file(&icon.file)?; // hash-verified
+        let rel = format!(".dropkit/{}", icon.file.path);
+        let target = install_dir.join(".dropkit").join(&icon.file.path);
+        txn.write_file(&target, &data)?;
+        if !installed_files.contains(&rel) {
+            installed_files.push(rel);
+        }
+        display_icon = Some(if icon.is_ico() {
+            format!("{},0", target.display())
+        } else {
+            target.display().to_string()
+        });
+    }
+    // Custom-page answers, next to state.json (which carries the
+    // same map) for tools that only want the answers.
+    if !spec.ui.pages.is_empty() {
+        let json = serde_json::to_vec_pretty(answers)
+            .map_err(|e| Error::Install(format!("answers serialize: {e}")))?;
+        let target = InstalledState::state_dir(install_dir).join("answers.json");
+        txn.write_file(&target, &json)?;
+        let rel = ".dropkit/answers.json".to_string();
+        if !installed_files.contains(&rel) {
+            installed_files.push(rel);
         }
     }
 
@@ -590,6 +665,7 @@ fn install_inner(
         uninstall_command: format!("\"{}\" /uninstall", uninstaller.display()),
         quiet_uninstall_command: format!("\"{}\" /uninstall /silent", uninstaller.display()),
         estimated_size_kb: total_size / 1024,
+        display_icon,
     };
     let uninstall_key = format!(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
@@ -614,6 +690,7 @@ fn install_inner(
         registry_keys,
         autostart_name,
         components: selected.iter().cloned().collect(),
+        answers: answers.clone(),
     };
     state.save()?;
     Ok(state)

@@ -23,8 +23,12 @@ install_dir = "{ProgramFiles}\\Hello App"
 # 主程序相对安装目录的路径。示例应用只有一个文本文件，所以写它；
 # 真实应用这里写自己的 exe，比如 "HelloApp.exe"。
 main_exe = "hello.txt"
+# 应用图标（.ico / .png，相对本配置文件）：安装器与卸载器的文件图标、
+# 向导窗口与任务栏图标、卸载列表图标都用它。.ico 还会替换安装器本体的
+# PE 图标资源；.png 只用于向导界面与卸载列表。
+icon = "hello.ico"
 
-# 组件：用户安装时可以勾选（Phase 1 用 /components=docs 这种参数选）。
+# 组件：用户安装时可以勾选，静默安装用 /components=docs 这种参数选。
 # required = true 的组件不许取消，始终会装。
 [[components]]
 id = "core"
@@ -90,7 +94,7 @@ name = "Hello App"
 target = "hello.txt"
 # args = "--minimized"
 
-# 依赖项：Phase 1 仅 schema 占位，只解析校验、不会真的下载安装。
+# 依赖项：目前只解析校验，不会真的下载安装。
 # 下面是写法示例，保持注释状态；后续阶段启用时再打开。
 # [[dependencies]]
 # id = "webview2"
@@ -99,7 +103,7 @@ target = "hello.txt"
 # silent_args = "/silent /install"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
-# 图形向导（Phase 2）：双击安装包时显示。
+# 图形向导：双击安装包时显示。
 # mode = "auto"：包里带了 WinUI 前端（打包时加 --ui-dir）且机器上有
 #   Windows App Runtime 就用 WinUI 界面，否则用原生回退向导。
 # mode = "fallback"：永远用原生回退向导。mode = "none"：无界面，双击等同控制台安装。
@@ -112,7 +116,24 @@ license = "license.txt"
 # 静默模式不受影响。不写默认 3500，写 0 关闭。
 min_progress_ms = 4000
 
-# 更新 feed 预留（Phase 4 才生效，现在只解析校验、不联网）：
+# 自定义向导页：组件页之后、目录页之前显示。kind 可选
+# info（纯文本）/ text（单行输入）/ checkbox（多选）/ radio（单选）。
+# 答案写入安装目录 .dropkit/answers.json 与 state.json；选项写了
+# component 时，勾选与否直接决定该组件装不装。静默安装用默认值。
+[[ui.pages]]
+id = "extras"
+kind = "checkbox"
+title = "可选内容"
+body = "选择要安装的附加内容。"
+
+[[ui.pages.options]]
+id = "docs"
+label = "说明文档"
+description = "一份示例文档，不装也不影响使用"
+default = true
+component = "docs"
+
+# 更新 feed 预留（现在只解析校验、不联网）：
 # [update]
 # feed_url = "https://example.com/hello-app/feed.json"
 # channel = "stable"

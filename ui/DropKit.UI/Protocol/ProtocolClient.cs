@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -94,13 +95,18 @@ public sealed class ProtocolClient : IDisposable
         // hello 是连上后的第一条，带协议版本与会话令牌防冒充，
         // 并声明本前端支持的能力（capabilities），协调进程只下发
         // 交集里能力对应的数据；旧协调进程不认识此字段会直接忽略。
-        await SendJsonAsync(new
+        var capabilities = new JsonArray();
+        foreach (var capability in FrontendCapabilities.All)
         {
-            type = "hello",
-            protocol = ProtocolVersion.Current,
-            token = _token,
-            frontend = "winui",
-            capabilities = FrontendCapabilities.All,
+            capabilities.Add(capability);
+        }
+        await SendJsonAsync(new JsonObject
+        {
+            ["type"] = "hello",
+            ["protocol"] = ProtocolVersion.Current,
+            ["token"] = _token,
+            ["frontend"] = "winui",
+            ["capabilities"] = capabilities,
         }).ConfigureAwait(false);
 
         _readLoop = Task.Run(ReadLoopAsync);
@@ -108,31 +114,57 @@ public sealed class ProtocolClient : IDisposable
 
     public Task SendInstallAsync(InstallOptions options)
     {
-        return SendJsonAsync(new
+        var components = new JsonArray();
+        foreach (var component in options.Components)
         {
-            type = "install",
-            options = new
+            components.Add(component);
+        }
+        var answers = new JsonObject();
+        foreach (var (pageId, value) in options.Answers)
+        {
+            answers[pageId] = value switch
             {
-                dir = options.Dir,
-                components = options.Components,
-                desktop_shortcut = options.DesktopShortcut,
-                start_menu_shortcut = options.StartMenuShortcut,
+                string text => JsonValue.Create(text),
+                string[] choices => ChoicesArray(choices),
+                _ => JsonValue.Create(value.ToString() ?? ""),
+            };
+        }
+        return SendJsonAsync(new JsonObject
+        {
+            ["type"] = "install",
+            ["options"] = new JsonObject
+            {
+                ["dir"] = options.Dir,
+                ["components"] = components,
+                ["desktop_shortcut"] = options.DesktopShortcut,
+                ["start_menu_shortcut"] = options.StartMenuShortcut,
+                ["answers"] = answers,
             },
         });
+
+        static JsonArray ChoicesArray(string[] choices)
+        {
+            var array = new JsonArray();
+            foreach (var choice in choices)
+            {
+                array.Add(choice);
+            }
+            return array;
+        }
     }
 
     public Task SendUninstallAsync(bool keepUserData)
     {
-        return SendJsonAsync(new
+        return SendJsonAsync(new JsonObject
         {
-            type = "uninstall",
-            keep_user_data = keepUserData,
+            ["type"] = "uninstall",
+            ["keep_user_data"] = keepUserData,
         });
     }
 
     public Task SendCancelAsync()
     {
-        return SendJsonAsync(new { type = "cancel" });
+        return SendJsonAsync(new JsonObject { ["type"] = "cancel" });
     }
 
     /// <summary>
@@ -170,14 +202,16 @@ public sealed class ProtocolClient : IDisposable
         }
     }
 
-    private async Task SendJsonAsync(object payload)
+    // 手写 JsonObject 而不是反射序列化匿名类型：发布裁剪后
+    // 反射序列化不可靠，JsonNode 不依赖反射。
+    private async Task SendJsonAsync(JsonObject payload)
     {
         if (_writer is null)
         {
             throw new InvalidOperationException("Pipe is not connected.");
         }
 
-        var line = JsonSerializer.Serialize(payload);
+        var line = payload.ToJsonString();
         await _writeLock.WaitAsync(_shutdown.Token).ConfigureAwait(false);
         try
         {

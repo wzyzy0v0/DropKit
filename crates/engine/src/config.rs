@@ -103,6 +103,77 @@ pub struct UiConfig {
     /// validation so a typo cannot wedge the wizard.
     #[serde(default = "default_min_progress_ms")]
     pub min_progress_ms: u32,
+    /// Custom wizard pages (`[[ui.pages]]`), shown after the
+    /// components page in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<CustomPageDef>,
+}
+
+/// One `[[ui.pages]]` custom wizard page. `kind` decides the
+/// control: `info` (text only), `text` (single-line input),
+/// `checkbox` (multi-select options) or `radio` (single-select
+/// options). Answers travel back in `install.options.answers`
+/// keyed by page `id`: a string for text/radio, a list of option
+/// ids for checkbox. An option may name a `component`; selecting
+/// it selects that component, leaving every option linked to a
+/// component unselected deselects it (required components stay).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomPageDef {
+    pub id: String,
+    #[serde(default)]
+    pub kind: CustomPageKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// Text pages must be non-empty; radio pages must have a
+    /// selection. Checkbox/info pages ignore it.
+    #[serde(default)]
+    pub required: bool,
+    /// Text input placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Text default value, or the default radio option id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<CustomPageOption>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomPageKind {
+    #[default]
+    Info,
+    Text,
+    Checkbox,
+    Radio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomPageOption {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// Initially selected (checkbox; for radio at most one).
+    #[serde(default)]
+    pub default: bool,
+    /// Component this option controls, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+}
+
+/// A custom-page answer: text/radio pages answer a string,
+/// checkbox pages answer the selected option ids.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AnswerValue {
+    Text(String),
+    Choices(Vec<String>),
 }
 
 impl Default for UiConfig {
@@ -111,6 +182,7 @@ impl Default for UiConfig {
             mode: UiMode::default(),
             license: None,
             min_progress_ms: DEFAULT_MIN_PROGRESS_MS,
+            pages: Vec::new(),
         }
     }
 }
@@ -143,6 +215,13 @@ pub struct App {
     /// Main executable relative to the install dir, if any.
     #[serde(default)]
     pub main_exe: Option<String>,
+    /// Application icon file (`.ico` or `.png`), relative to the
+    /// config file. Embedded in the package: an `.ico` also
+    /// replaces the stub PE icon resources at pack time, so the
+    /// setup/uninstaller file icon, wizard window/taskbar icon and
+    /// the uninstall list `DisplayIcon` all show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -422,6 +501,92 @@ impl InstallerSpec {
                 ));
             }
         }
+        if let Some(icon) = self.app_icon_path() {
+            let lower = icon.to_lowercase();
+            if !is_safe_relative(icon) || !(lower.ends_with(".ico") || lower.ends_with(".png")) {
+                errs.push(format!(
+                    "app.icon '{icon}' must be a safe relative .ico or .png path (relative to the config file)"
+                ));
+            }
+        }
+        if self.ui.pages.len() > 16 {
+            errs.push("ui.pages has more than 16 pages".into());
+        }
+        let mut page_ids = HashSet::new();
+        for page in &self.ui.pages {
+            if !is_slug(&page.id) {
+                errs.push(format!("ui.pages id '{}' must be a slug", page.id));
+            }
+            if !page_ids.insert(page.id.clone()) {
+                errs.push(format!("duplicate ui.pages id '{}'", page.id));
+            }
+            if page.options.len() > 6 {
+                errs.push(format!("ui.pages '{}' has more than 6 options", page.id));
+            }
+            match page.kind {
+                CustomPageKind::Info | CustomPageKind::Text => {
+                    if !page.options.is_empty() {
+                        errs.push(format!(
+                            "ui.pages '{}' is {:?} and must not declare options",
+                            page.id, page.kind
+                        ));
+                    }
+                }
+                CustomPageKind::Checkbox | CustomPageKind::Radio => {
+                    if page.options.is_empty() {
+                        errs.push(format!(
+                            "ui.pages '{}' needs at least one [[ui.pages.options]]",
+                            page.id
+                        ));
+                    }
+                }
+            }
+            if page.kind == CustomPageKind::Checkbox && page.default.is_some() {
+                errs.push(format!(
+                    "ui.pages '{}' is checkbox; set default on its options, not the page",
+                    page.id
+                ));
+            }
+            let mut option_ids = HashSet::new();
+            for option in &page.options {
+                if !is_slug(&option.id) {
+                    errs.push(format!(
+                        "ui.pages '{}' option id '{}' must be a slug",
+                        page.id, option.id
+                    ));
+                }
+                if !option_ids.insert(option.id.clone()) {
+                    errs.push(format!(
+                        "ui.pages '{}' has duplicate option id '{}'",
+                        page.id, option.id
+                    ));
+                }
+                if let Some(component) = &option.component {
+                    if !component_ids.contains(component) {
+                        errs.push(format!(
+                            "ui.pages '{}' option '{}' references unknown component '{component}'",
+                            page.id, option.id
+                        ));
+                    }
+                }
+            }
+            if page.kind == CustomPageKind::Radio {
+                if page.options.iter().filter(|o| o.default).count() > 1 {
+                    errs.push(format!(
+                        "ui.pages '{}' is radio; at most one option may be default",
+                        page.id
+                    ));
+                }
+                if let Some(default) = &page.default {
+                    if !option_ids.contains(default) {
+                        errs.push(format!(
+                            "ui.pages '{}' default '{default}' is not one of its options",
+                            page.id
+                        ));
+                    }
+                }
+            }
+        }
         for d in &self.dependencies {
             if !is_slug(&d.id) {
                 errs.push(format!("dependency id '{}' must be a slug", d.id));
@@ -470,6 +635,126 @@ impl InstallerSpec {
             }
             i += 1;
         }
+    }
+
+    /// Icon path from `[app] icon`, falling back to the builder's
+    /// earlier `[extensions] icon` spelling so existing configs
+    /// keep working.
+    pub fn app_icon_path(&self) -> Option<&str> {
+        if let Some(icon) = &self.app.icon {
+            return Some(icon);
+        }
+        self.extensions.get("icon").and_then(|v| v.as_str())
+    }
+
+    /// Answers implied by page defaults (silent installs, and the
+    /// starting point the wizard pre-fills).
+    pub fn default_answers(&self) -> BTreeMap<String, AnswerValue> {
+        let mut answers = BTreeMap::new();
+        for page in &self.ui.pages {
+            match page.kind {
+                CustomPageKind::Info => {}
+                CustomPageKind::Text => {
+                    answers.insert(
+                        page.id.clone(),
+                        AnswerValue::Text(page.default.clone().unwrap_or_default()),
+                    );
+                }
+                CustomPageKind::Checkbox => {
+                    answers.insert(
+                        page.id.clone(),
+                        AnswerValue::Choices(
+                            page.options
+                                .iter()
+                                .filter(|o| o.default)
+                                .map(|o| o.id.clone())
+                                .collect(),
+                        ),
+                    );
+                }
+                CustomPageKind::Radio => {
+                    let selected = page.default.clone().or_else(|| {
+                        page.options
+                            .iter()
+                            .find(|o| o.default)
+                            .map(|o| o.id.clone())
+                    });
+                    if let Some(selected) = selected {
+                        answers.insert(page.id.clone(), AnswerValue::Text(selected));
+                    }
+                }
+            }
+        }
+        answers
+    }
+
+    /// Merge wizard answers over the defaults and validate them
+    /// against the declared pages. Unknown pages/options and type
+    /// mismatches are config errors (exit code 2), never ignored:
+    /// a silently dropped answer could install the wrong thing.
+    pub fn resolve_answers(
+        &self,
+        provided: Option<&BTreeMap<String, AnswerValue>>,
+    ) -> Result<BTreeMap<String, AnswerValue>> {
+        let mut answers = self.default_answers();
+        if let Some(provided) = provided {
+            for (id, value) in provided {
+                let Some(page) = self.ui.pages.iter().find(|p| &p.id == id) else {
+                    return Err(Error::InvalidArgs(format!(
+                        "answer for unknown custom page '{id}'"
+                    )));
+                };
+                match (page.kind, value) {
+                    (CustomPageKind::Text, AnswerValue::Text(_)) => {}
+                    (CustomPageKind::Radio, AnswerValue::Text(selected)) => {
+                        if !selected.is_empty() && !page.options.iter().any(|o| &o.id == selected) {
+                            return Err(Error::InvalidArgs(format!(
+                                "custom page '{id}' answer '{selected}' is not one of its options"
+                            )));
+                        }
+                    }
+                    (CustomPageKind::Checkbox, AnswerValue::Choices(selected)) => {
+                        let mut seen = HashSet::new();
+                        for option in selected {
+                            if !page.options.iter().any(|o| &o.id == option) {
+                                return Err(Error::InvalidArgs(format!(
+                                    "custom page '{id}' answer '{option}' is not one of its options"
+                                )));
+                            }
+                            if !seen.insert(option.clone()) {
+                                return Err(Error::InvalidArgs(format!(
+                                    "custom page '{id}' answer repeats option '{option}'"
+                                )));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(Error::InvalidArgs(format!(
+                            "custom page '{id}' answer has the wrong type for a {:?} page",
+                            page.kind
+                        )));
+                    }
+                }
+                answers.insert(id.clone(), value.clone());
+            }
+        }
+        for page in &self.ui.pages {
+            if !page.required {
+                continue;
+            }
+            let satisfied = match answers.get(&page.id) {
+                Some(AnswerValue::Text(text)) => !text.trim().is_empty(),
+                Some(AnswerValue::Choices(selected)) => !selected.is_empty(),
+                None => false,
+            };
+            if !satisfied {
+                return Err(Error::InvalidArgs(format!(
+                    "custom page '{}' requires an answer",
+                    page.id
+                )));
+            }
+        }
+        Ok(answers)
     }
 }
 
@@ -788,6 +1073,74 @@ source = "app/hello.txt"
         assert!(!condition_matches_on("arch=x64", "windows", "aarch64"));
         assert!(condition_matches_on("os=windows", "windows", "x86_64"));
         assert!(!condition_matches_on("os=windows", "linux", "x86_64"));
+    }
+
+    #[test]
+    fn custom_pages_parse_validate_and_resolve_answers() {
+        let cfg = format!(
+            "{GOOD}\n[[components]]\nid = \"docs\"\ntitle = \"Docs\"\n[ui]\n[[ui.pages]]\nid = \"extras\"\nkind = \"checkbox\"\ntitle = \"Extras\"\n[[ui.pages.options]]\nid = \"docs\"\nlabel = \"Docs\"\ndefault = true\ncomponent = \"docs\"\n[[ui.pages]]\nid = \"owner\"\nkind = \"text\"\nrequired = true\ndefault = \"me\"\n[[ui.pages]]\nid = \"edition\"\nkind = \"radio\"\ndefault = \"std\"\n[[ui.pages.options]]\nid = \"std\"\nlabel = \"Standard\"\n[[ui.pages.options]]\nid = \"full\"\nlabel = \"Full\"\n"
+        );
+        let spec = InstallerSpec::from_toml(&cfg).unwrap();
+        assert_eq!(spec.ui.pages.len(), 3);
+        let defaults = spec.resolve_answers(None).unwrap();
+        assert_eq!(
+            defaults["extras"],
+            AnswerValue::Choices(vec!["docs".to_string()])
+        );
+        assert_eq!(defaults["owner"], AnswerValue::Text("me".into()));
+        assert_eq!(defaults["edition"], AnswerValue::Text("std".into()));
+        // Wizard answers override defaults; unknown pages/options,
+        // wrong types and missing required answers are errors.
+        let mut provided = BTreeMap::new();
+        provided.insert("extras".to_string(), AnswerValue::Choices(vec![]));
+        provided.insert("owner".to_string(), AnswerValue::Text("ci".into()));
+        let resolved = spec.resolve_answers(Some(&provided)).unwrap();
+        assert_eq!(resolved["extras"], AnswerValue::Choices(vec![]));
+        let mut bad = BTreeMap::new();
+        bad.insert("nope".to_string(), AnswerValue::Text("x".into()));
+        assert!(spec.resolve_answers(Some(&bad)).is_err());
+        let mut bad = BTreeMap::new();
+        bad.insert("edition".to_string(), AnswerValue::Text("deluxe".into()));
+        assert!(spec.resolve_answers(Some(&bad)).is_err());
+        let mut bad = BTreeMap::new();
+        bad.insert("owner".to_string(), AnswerValue::Text("  ".into()));
+        assert!(spec.resolve_answers(Some(&bad)).is_err());
+        // Bad declarations: unknown component, duplicate page id,
+        // options on a text page, radio default not an option.
+        assert!(InstallerSpec::from_toml(
+            &cfg.replace("component = \"docs\"", "component = \"nope\"")
+        )
+        .is_err());
+        assert!(InstallerSpec::from_toml(&format!(
+            "{cfg}\n[[ui.pages]]\nid = \"extras\"\nkind = \"info\"\n"
+        ))
+        .is_err());
+        assert!(InstallerSpec::from_toml(&format!(
+            "{GOOD}\n[ui]\n[[ui.pages]]\nid = \"t\"\nkind = \"text\"\n[[ui.pages.options]]\nid = \"a\"\n"
+        ))
+        .is_err());
+        assert!(InstallerSpec::from_toml(
+            &cfg.replace("default = \"std\"", "default = \"deluxe\"")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn app_icon_field_and_legacy_extensions_spelling() {
+        let cfg = GOOD.replace(
+            "id = \"hello-app\"",
+            "id = \"hello-app\"\nicon = \"app.ico\"",
+        );
+        let spec = InstallerSpec::from_toml(&cfg).unwrap();
+        assert_eq!(spec.app_icon_path(), Some("app.ico"));
+        let legacy = format!("{GOOD}\n[extensions]\nicon = \"old.png\"\n");
+        let spec = InstallerSpec::from_toml(&legacy).unwrap();
+        assert_eq!(spec.app_icon_path(), Some("old.png"));
+        let bad = GOOD.replace(
+            "id = \"hello-app\"",
+            "id = \"hello-app\"\nicon = \"../app.gif\"",
+        );
+        assert!(InstallerSpec::from_toml(&bad).is_err());
     }
 
     #[test]

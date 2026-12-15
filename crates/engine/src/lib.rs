@@ -15,6 +15,7 @@ pub mod hooks;
 pub mod install;
 pub mod journal;
 pub mod package;
+pub mod pe_icon;
 pub mod platform;
 pub mod protocol;
 pub mod signing;
@@ -25,7 +26,8 @@ pub mod windows;
 pub use args::{parse_args, InstallerArgs, HELP};
 pub use cleanup::run_cleanup;
 pub use config::{
-    default_min_progress_ms, InstallerSpec, UiConfig, UiMode, UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
+    default_min_progress_ms, AnswerValue, CustomPageDef, CustomPageKind, CustomPageOption,
+    InstallerSpec, UiConfig, UiMode, UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
 };
 pub use dependencies::{DependencyChecker, DependencyStatus, UnknownDependencyChecker};
 pub use error::{Error, ExitCode, Result};
@@ -37,7 +39,9 @@ pub use install::{
 pub use journal::InstalledState;
 pub use package::{
     build_package, build_package_with_frontend, collect_files, collect_frontend_files,
-    read_license_text, FrontendSource, Manifest, ManifestFrontend, Package,
+    read_app_icon, read_license_text, FrontendSource, Manifest, ManifestFrontend, ManifestIcon,
+    Package,
 };
+pub use pe_icon::{parse_ico, replace_pe_icon};
 pub use platform::{default_platform, Platform, UninstallInfo};
 pub use signing::{NoopSigner, Signer};

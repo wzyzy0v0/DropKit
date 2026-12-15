@@ -94,6 +94,11 @@ pub struct InstalledState {
     pub registry_keys: Vec<String>,
     pub autostart_name: Option<String>,
     pub components: Vec<String>,
+    /// Custom-page answers as resolved at install time (defaults
+    /// merged). Also written to `.dropkit/answers.json`. Absent in
+    /// state files from older versions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub answers: std::collections::BTreeMap<String, crate::config::AnswerValue>,
 }
 
 impl InstalledState {

@@ -352,6 +352,7 @@ fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
                 fail_after_steps: None,
                 desktop_shortcut: None,
                 start_menu_shortcut: None,
+                answers: None,
             };
             install(&mut package, platform, &options, &mut log).map(|_| ())
         }

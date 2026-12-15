@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::config::{AnswerValue, CustomPageKind};
 use crate::error::{Error, Result};
 use crate::package::Manifest;
 
@@ -57,6 +58,11 @@ pub struct InstallRequest {
     /// Coordinator -> worker only; front ends omit it (defaults false).
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_downgrade: bool,
+    /// Custom-page answers keyed by page id: string for text/radio
+    /// pages, selected option ids for checkbox pages. Absent from
+    /// older front ends; the engine then uses page defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, AnswerValue>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -104,6 +110,13 @@ pub struct InitApp {
     /// Additive optional field: older front ends ignore it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub main_exe: String,
+    /// Application icon file the coordinator extracted for this
+    /// session (config `[app] icon`), for the window/taskbar icon
+    /// and header. Additive optional field; empty when the package
+    /// carries no icon or the coordinator is older. Filled in by
+    /// the coordinator, which owns the temp directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -127,10 +140,11 @@ fn is_install_mode(v: &str) -> bool {
     v.is_empty() || v == "install"
 }
 
-/// Custom wizard page extension point (see docs/前端协议.md). The
-/// coordinator does not emit any yet (config `[[ui.pages]]` lands with
-/// the Phase 3 packaging tools); front ends render `kind == "info"`
-/// pages and skip kinds they do not know.
+/// One custom wizard page (config `[[ui.pages]]`, see
+/// docs/前端协议.md). Kinds: `info` (text only), `text`
+/// (single-line input), `checkbox` (multi-select options) and
+/// `radio` (single-select options). Front ends skip kinds they do
+/// not know; answers come back in `install.options.answers`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CustomPage {
     pub id: String,
@@ -138,6 +152,28 @@ pub struct CustomPage {
     #[serde(default)]
     pub body: String,
     pub kind: String,
+    /// Text/radio: the answer must be non-empty/selected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// Text input placeholder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placeholder: String,
+    /// Text default value, or the default radio option id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<CustomPageOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomPageOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Initially selected (checkbox; radio at most one).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
 }
 
 /// Coordinator -> front end, and worker -> coordinator (all but `init`).
@@ -312,6 +348,7 @@ pub fn init_message_with_capabilities(
             version: spec.app.version.clone(),
             publisher: spec.app.publisher.clone(),
             main_exe: spec.app.main_exe.clone().unwrap_or_default(),
+            icon_path: String::new(),
         },
         license_text: manifest.license_text.clone().unwrap_or_default(),
         components: {
@@ -342,7 +379,44 @@ pub fn init_message_with_capabilities(
         default_dir: default_dir.to_string_lossy().into_owned(),
         install_size_bytes: manifest.files.iter().map(|f| f.size).sum(),
         strings: spec.strings.clone(),
-        custom_pages: Vec::new(),
+        custom_pages: spec
+            .ui
+            .pages
+            .iter()
+            .map(|page| CustomPage {
+                id: page.id.clone(),
+                title: if page.title.is_empty() {
+                    page.id.clone()
+                } else {
+                    page.title.clone()
+                },
+                body: page.body.clone(),
+                kind: match page.kind {
+                    CustomPageKind::Info => "info",
+                    CustomPageKind::Text => "text",
+                    CustomPageKind::Checkbox => "checkbox",
+                    CustomPageKind::Radio => "radio",
+                }
+                .to_string(),
+                required: page.required,
+                placeholder: page.placeholder.clone().unwrap_or_default(),
+                default_value: page.default.clone().unwrap_or_default(),
+                options: page
+                    .options
+                    .iter()
+                    .map(|option| CustomPageOption {
+                        id: option.id.clone(),
+                        label: if option.label.is_empty() {
+                            option.id.clone()
+                        } else {
+                            option.label.clone()
+                        },
+                        description: option.description.clone(),
+                        default: option.default,
+                    })
+                    .collect(),
+            })
+            .collect(),
         min_progress_ms: spec.ui.min_progress_ms,
         mode: "install".into(),
     }
@@ -374,6 +448,7 @@ pub fn uninstall_init_message(
             version: state.version.clone(),
             publisher: state.publisher.clone(),
             main_exe: String::new(),
+            icon_path: String::new(),
         },
         license_text: String::new(),
         components: Vec::new(),
@@ -383,6 +458,16 @@ pub fn uninstall_init_message(
         custom_pages: Vec::new(),
         min_progress_ms: spec.ui.min_progress_ms,
         mode: "uninstall".into(),
+    }
+}
+
+/// Fill in `app.icon_path` on an `init` message. The coordinator
+/// extracts the packed icon into its session temp directory and
+/// tells the front end where it is; the protocol builders cannot
+/// know that path.
+pub fn set_init_icon_path(init: &mut Outbound, icon_path: &Path) {
+    if let Outbound::Init { app, .. } = init {
+        app.icon_path = icon_path.to_string_lossy().into_owned();
     }
 }
 
@@ -561,6 +646,7 @@ welcome_title = "欢迎"
             files: vec![],
             frontend: None,
             license_text: Some("license body".into()),
+            icon: None,
         };
         let init = init_message(&manifest, Path::new(r"C:\Program Files\Hello"));
         let line = init.to_json_line();

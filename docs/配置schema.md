@@ -20,6 +20,7 @@
 | `id` | string | 是 | 应用唯一标识，建议反域名写法，如 `com.example.hello-app`。用来定位已装版本和卸载登记，发布后不要改，改了会被当成另一个应用 |
 | `install_dir` | string | 否 | 默认安装目录，支持 `{ProgramFiles}` 占位。缺省为 `{ProgramFiles}\<app name>`。用户用 `/dir=` 可以覆盖 |
 | `main_exe` | string | 否 | 主程序相对安装目录的路径，如 `HelloApp.exe`。快捷方式和自启动没写 target 时可以参照它 |
+| `icon` | string | 否 | 应用图标文件，`.ico` 或 `.png`，相对配置文件目录。打包时读入安装包：向导窗口与任务栏图标、头部图、卸载登记 `DisplayIcon` 都用它，图标文件装到 `<安装目录>\.dropkit\app.ico`（或 `app.png`）。`.ico` 还会在打包时替换安装器本体的 PE 图标资源，Setup.exe 与 uninstall.exe 的文件图标随之生效；`.png` 只用于向导界面与卸载列表，文件图标不变。图形打包器的图标字段写的是这一项；旧配置写在 `[extensions] icon` 的也认 |
 
 ## [[files]] 要装的文件
 
@@ -104,6 +105,38 @@ per-machine 安装写的是 HKLM 的 Run 键，所有用户登录都会启动。
 
 前端怎么打包、协调进程/worker 协议见 `docs/前端协议.md`。测试开关：环境变量 `DROPKIT_FORCE_FALLBACK=1` 强制回退界面，只供 CI 验证。
 
+### [[ui.pages]] 自定义向导页
+
+组件页之后、目录页之前按声明顺序显示，双前端（WinUI 与原生回退）都渲染。最多 16 页，每页最多 6 个选项。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | string | 是 | 页标识，答案以它为键。只允许小写字母、数字、连字符、下划线、点，不许重复 |
+| `kind` | string | 否 | `info` 纯文本（默认）、`text` 单行输入、`checkbox` 多选、`radio` 单选 |
+| `title` / `body` | string | 否 | 页标题与说明文字。标题缺省用 `id` |
+| `required` | bool | 否 | `text` 必须非空、`radio` 必须选中、`checkbox` 至少选一项，否则向导不让继续，静默安装直接报错（退出码 2） |
+| `placeholder` | string | 否 | `text` 页输入框占位文字 |
+| `default` | string | 否 | `text` 页默认值，或 `radio` 页默认选项 `id` |
+| `options` | array | checkbox/radio 是 | 选项列表，写成 `[[ui.pages.options]]`，见下表 |
+
+`[[ui.pages.options]]` 字段：`id`（必填，页内不许重复）、`label` 显示名（缺省用 `id`）、`description` 说明、`default` 是否默认选中（`radio` 最多一个）、`component` 关联组件 id。选项关联组件时以答案为准：任一关联选项被选中就装该组件，全部未选就不装（必填组件除外；别的组件 `depends_on` 它时仍会带上）。
+
+答案经前端协议 `install.options.answers` 回传，键为页 `id`：`text`/`radio` 是字符串，`checkbox` 是选中选项 `id` 数组。安装后答案写入 `<安装目录>\.dropkit\answers.json` 与 `state.json` 的 `answers` 字段。静默安装没有向导答案，用各页默认值。答案里出现未知页、未知选项或类型不对，安装直接报错，不默默忽略。
+
+```toml
+[[ui.pages]]
+id = "extras"
+kind = "checkbox"
+title = "可选内容"
+body = "选择要安装的附加内容。"
+
+[[ui.pages.options]]
+id = "docs"
+label = "说明文档"
+default = true
+component = "docs"
+```
+
 ## [update] 更新 feed（预留，暂不生效）
 
 字段先定下来，现在只解析校验，不联网、不检查更新。更新 feed 清单结构（版本、文件块哈希等）定义在 engine 的 `update` 模块，挂钩点就是这里的 `feed_url`。
@@ -133,6 +166,7 @@ publisher = "Example"
 id = "com.example.hello-app"
 install_dir = "{ProgramFiles}\\Hello App"
 main_exe = "hello.txt"
+icon = "hello.ico"
 
 [[components]]
 id = "core"
@@ -193,6 +227,8 @@ license = "license.txt"
 - `[[files]]` 的 `component` 如果写了，必须能在 `[[components]]` 里找到对应 id；组件 id 不许重复。
 - `required = true` 的组件，其 `default` 视为始终勾选；安装时 `/components=` 传了不存在的组件 id 直接报错（退出码 2），不许默默忽略。`depends_on` 引用的 id 必须存在、不许自依赖、不许循环；`condition` 只接受 `arch=...` / `os=...` 形式。
 - `schema_version` 高于工具支持版本报错；`[ui] mode` 只接受 `auto` / `fallback` / `none`；`[ui] license` 必须是安全的相对路径且文件存在；`[update] feed_url` 必须是 `https://` 开头。
+- `[app] icon` 必须是安全的相对路径、`.ico` 或 `.png`，文件存在且格式可解析（`.ico` 目录与图片范围、`.png` 签名），大小上限 2 MiB。`.ico` 打包时还要能替换 stub 的 PE 图标资源：stub 必须是带资源节的 PE、资源节在最后、无签名与 overlay，否则打包报错，不静默跳过。
+- `[[ui.pages]]` 页 `id` 不许重复；`info`/`text` 页不许声明选项，`checkbox`/`radio` 页至少一个选项；选项 `component` 必须指向已声明组件；`radio` 的 `default` 必须是其选项之一、默认选项最多一个。
 - `[[shortcuts]]` 的 `location` 只接受 `desktop` 或 `start_menu`；`target` 必须是相对路径。
 - `[[associations]]` 的 `extension` 必须以点开头、只含字母数字；`prog_id` 非空。同一扩展名不许重复声明。
 - `[[protocols]]` 的 `scheme` 必须小写字母开头，只含小写字母、数字、`+`、`-`、`.`；不许和已有协议重复声明。

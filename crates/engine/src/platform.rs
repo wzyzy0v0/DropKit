@@ -32,6 +32,9 @@ pub struct UninstallInfo {
     pub uninstall_command: String,
     pub quiet_uninstall_command: String,
     pub estimated_size_kb: u64,
+    /// `DisplayIcon` registry value (icon file path, `,0` suffix
+    /// for .ico), when the package carries an application icon.
+    pub display_icon: Option<String>,
 }
 
 /// Send + Sync: the GUI coordinator calls elevation on a thread while

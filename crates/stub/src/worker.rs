@@ -123,6 +123,7 @@ fn run_worker_inner(
                     fail_after_steps: None,
                     desktop_shortcut: Some(options.desktop_shortcut),
                     start_menu_shortcut: Some(options.start_menu_shortcut),
+                    answers: Some(options.answers.clone()),
                 };
                 let state = install_with_progress(
                     &mut package,

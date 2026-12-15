@@ -365,6 +365,9 @@ impl Platform for WindowsPlatform {
             "InstallLocation",
             &info.install_location.to_string_lossy(),
         )?;
+        if let Some(icon) = &info.display_icon {
+            self.set_registry_value(&key, "DisplayIcon", icon)?;
+        }
         self.set_registry_value(&key, "UninstallString", &info.uninstall_command)?;
         self.set_registry_value(&key, "QuietUninstallString", &info.quiet_uninstall_command)?;
         // EstimatedSize is a DWORD in KB.

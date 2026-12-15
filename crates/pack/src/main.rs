@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use engine::{
-    build_package_with_frontend, collect_files, collect_frontend_files, read_license_text,
-    FrontendSource, InstallerSpec, Package,
+    build_package_with_frontend, collect_files, collect_frontend_files, read_app_icon,
+    read_license_text, FrontendSource, InstallerSpec, Package,
 };
 
 #[derive(Parser)]
@@ -69,16 +69,28 @@ publisher = "Your Name"
 id = "my-app"
 # install_dir = "{ProgramFiles}\\My App"
 main_exe = "MyApp.exe"
+# icon = "app.ico"
 
 [[files]]
 source = "app"
 
-# Graphical wizard (Phase 2). mode: auto (WinUI if packed + runtime
+# Graphical wizard. mode: auto (WinUI if packed + runtime
 # present, else native fallback), fallback, or none.
 # Pack a front end with: dropkit build ... --ui-dir <publish-dir>
 # [ui]
 # mode = "auto"
 # license = "license.txt"
+#
+# Custom wizard page (info / text / checkbox / radio):
+# [[ui.pages]]
+# id = "extras"
+# kind = "checkbox"
+# title = "Optional content"
+# [[ui.pages.options]]
+# id = "docs"
+# label = "Documentation"
+# default = true
+# component = "docs"
 "#;
 
 fn load_spec(config: &Path) -> Result<(InstallerSpec, PathBuf), String> {
@@ -112,8 +124,11 @@ fn run(cli: Cli) -> Result<(), String> {
             // A configured license file must exist now, not at build time
             // on another machine.
             let license = read_license_text(&spec, &base).map_err(|e| e.to_string())?;
+            // A configured icon must exist and parse now, not at
+            // build time on another machine.
+            let icon = read_app_icon(&spec, &base).map_err(|e| e.to_string())?;
             println!(
-                "ok: {} {} ({}), {} file(s) to package, ui mode {:?}{}",
+                "ok: {} {} ({}), {} file(s) to package, ui mode {:?}{}{}",
                 spec.app.name,
                 spec.app.version,
                 spec.app.id,
@@ -123,8 +138,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     ", license ok"
                 } else {
                     ""
+                },
+                match &icon {
+                    Some((name, data)) => format!(", icon {name} ({} bytes)", data.len()),
+                    None => String::new(),
                 }
             );
+            if !spec.ui.pages.is_empty() {
+                println!("custom pages: {}", spec.ui.pages.len());
+            }
             Ok(())
         }
         Command::Build {
@@ -207,6 +229,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         "none"
                     }
                 );
+                match &manifest.icon {
+                    Some(icon) => println!("icon: {} ({} bytes)", icon.file.path, icon.file.size),
+                    None => println!("icon: none"),
+                }
+                println!("custom pages: {}", spec.ui.pages.len());
                 println!("files: {}", manifest.files.len());
                 for f in &manifest.files {
                     println!(

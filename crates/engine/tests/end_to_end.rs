@@ -16,6 +16,7 @@ struct FakePlatform {
     root: PathBuf,
     registry: Mutex<HashMap<(String, String), String>>,
     uninstall_entry: Mutex<Option<(String, String)>>, // (display name, version)
+    display_icon: Mutex<Option<String>>,
 }
 
 impl Platform for FakePlatform {
@@ -79,6 +80,7 @@ impl Platform for FakePlatform {
     fn register_uninstall(&self, info: &UninstallInfo) -> Result<String> {
         *self.uninstall_entry.lock().unwrap() =
             Some((info.display_name.clone(), info.display_version.clone()));
+        *self.display_icon.lock().unwrap() = info.display_icon.clone();
         Ok(format!(
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
             info.app_id
@@ -316,6 +318,117 @@ fn unknown_component_rejected_before_touching_disk() {
         Err(Error::InvalidArgs(_)) => {}
         other => panic!("expected InvalidArgs, got {other:?}"),
     }
+    assert!(!install_dir.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_page_answers_drive_components_state_and_icon() {
+    let root = temp_root("custom-pages");
+    let platform = FakePlatform {
+        root: root.clone(),
+        ..Default::default()
+    };
+    let src = root.join("src");
+    std::fs::create_dir_all(src.join("app")).unwrap();
+    std::fs::write(src.join("app/hello.txt"), "hello").unwrap();
+    std::fs::write(src.join("app/docs.txt"), "docs").unwrap();
+    // Minimal PNG signature payload; the packer only checks the
+    // signature for .png icons (runtime decoding is the GUI's job).
+    let png: Vec<u8> = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+    std::fs::write(src.join("app.png"), &png).unwrap();
+    let spec = InstallerSpec::from_toml(
+        r#"
+[app]
+name = "Hello"
+version = "1.0.0"
+id = "hello-app"
+icon = "app.png"
+
+[[components]]
+id = "core"
+title = "Core"
+required = true
+
+[[components]]
+id = "docs"
+title = "Docs"
+default = true
+
+[[files]]
+source = "app/hello.txt"
+dest = "hello.txt"
+component = "core"
+
+[[files]]
+source = "app/docs.txt"
+dest = "docs.txt"
+component = "docs"
+
+[ui]
+[[ui.pages]]
+id = "extras"
+kind = "checkbox"
+title = "Extras"
+[[ui.pages.options]]
+id = "docs"
+label = "Docs"
+default = true
+component = "docs"
+[[ui.pages]]
+id = "owner"
+kind = "text"
+title = "Owner"
+"#,
+    )
+    .unwrap();
+    let bytes = build_package(&spec, &src, b"FAKE-STUB", 3).unwrap();
+    let pkg = root.join("setup.exe");
+    std::fs::write(&pkg, bytes).unwrap();
+
+    // Wizard answer unchecks docs: component deselected, answers
+    // recorded, icon file installed and registered as DisplayIcon.
+    let install_dir = root.join("install");
+    let mut package = Package::open(&pkg).unwrap();
+    assert!(package.manifest.icon.is_some());
+    let mut opts = options(&install_dir);
+    let mut answers = std::collections::BTreeMap::new();
+    answers.insert("extras".to_string(), engine::AnswerValue::Choices(vec![]));
+    answers.insert(
+        "owner".to_string(),
+        engine::AnswerValue::Text("ci".to_string()),
+    );
+    opts.answers = Some(answers);
+    let mut log = |_: &str| {};
+    install(&mut package, &platform, &opts, &mut log).unwrap();
+    assert!(install_dir.join("hello.txt").exists());
+    assert!(!install_dir.join("docs.txt").exists());
+    let state = engine::InstalledState::load(&install_dir).unwrap();
+    assert_eq!(
+        state.answers["owner"],
+        engine::AnswerValue::Text("ci".to_string())
+    );
+    let answers_json = std::fs::read_to_string(install_dir.join(".dropkit/answers.json")).unwrap();
+    assert!(answers_json.contains("\"owner\": \"ci\""), "{answers_json}");
+    assert_eq!(
+        std::fs::read(install_dir.join(".dropkit/app.png")).unwrap(),
+        png
+    );
+    let display_icon = platform.display_icon.lock().unwrap().clone().unwrap();
+    assert!(display_icon.ends_with("app.png"), "{display_icon}");
+    uninstall(&install_dir, &platform, &mut log).unwrap();
+    assert!(!install_dir.exists());
+
+    // Silent install (no answers) uses page defaults: docs on.
+    let mut package = Package::open(&pkg).unwrap();
+    install(&mut package, &platform, &options(&install_dir), &mut log).unwrap();
+    assert!(install_dir.join("docs.txt").exists());
+    let state = engine::InstalledState::load(&install_dir).unwrap();
+    assert_eq!(
+        state.answers["extras"],
+        engine::AnswerValue::Choices(vec!["docs".to_string()])
+    );
+    uninstall(&install_dir, &platform, &mut log).unwrap();
     assert!(!install_dir.exists());
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -7,7 +7,10 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet("winui", "fallback", "uninstall-winui", "uninstall-fallback")][string]$Mode,
   [Parameter(Mandatory = $true)][string]$ScreenshotDir,
   [string]$ShotPrefix = "",
-  [switch]$KeepUserData
+  [switch]$KeepUserData,
+  # example: 示例配置的一张勾选页（取消说明文档）；
+  # variant: 勾选 + 必填文本 + 单选三页；none: 无自定义页。
+  [ValidateSet("example", "variant", "none")][string]$CustomFlow = "example"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +28,7 @@ public static class DropKitMouse {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   public static void Click(int x, int y) {
@@ -193,6 +197,80 @@ function Set-TextBox([string]$Id, [string]$Value) {
   Start-Sleep -Milliseconds 400
 }
 
+function Assert-WindowIcon([string]$When) {
+  # 向导窗口必须带应用图标（WM_GETICON 大图标句柄非空）。
+  $winCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Window)
+  foreach ($win in [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+      [System.Windows.Automation.TreeScope]::Children, $winCond)) {
+    if ($win.Current.Name -match "Hello App") {
+      $handle = [IntPtr]$win.Current.NativeWindowHandle
+      $icon = [DropKitMouse]::SendMessage($handle, 0x007F, [IntPtr]1, [IntPtr]::Zero)
+      if ($icon -eq [IntPtr]::Zero) {
+        throw "向导窗口无大图标句柄（$When，模式 $Mode）"
+      }
+      Write-Host "窗口图标断言 OK（$When，模式 $Mode，句柄 $icon）"
+      return
+    }
+  }
+  throw "找不到向导窗口做图标断言（$When，模式 $Mode）"
+}
+
+function Toggle-Id([string]$Id) {
+  $el = Find-ByAutomationId $Id
+  $toggle = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+    $toggle.Toggle()
+  } else {
+    Invoke-Element $el
+  }
+  Start-Sleep -Milliseconds 400
+}
+
+# 自定义页流程（组件页之后、目录页之前）。示例包一张勾选页：
+# 取消说明文档，验证答案影响组件。变体包再加必填文本与单选页。
+function Invoke-CustomPagesWinUI {
+  if ($CustomFlow -eq "none") { return }
+  Find-ByAutomationId "CustomOption_docs" | Out-Null
+  Assert-WindowIcon "custom"
+  Save-Screenshot "custom"
+  Toggle-Id "CustomOption_docs"
+  Invoke-Element (Find-ByAutomationId "NextButton")
+  Start-Sleep -Milliseconds 800
+  if ($CustomFlow -eq "variant") {
+    Set-TextBox "CustomTextBox" "CI User"
+    Save-Screenshot "custom-text"
+    Invoke-Element (Find-ByAutomationId "NextButton")
+    Start-Sleep -Milliseconds 800
+    Invoke-Element (Find-ByAutomationId "CustomOption_with-docs")
+    Save-Screenshot "custom-radio"
+    Invoke-Element (Find-ByAutomationId "NextButton")
+    Start-Sleep -Milliseconds 800
+  }
+}
+
+function Invoke-CustomPagesFallback {
+  if ($CustomFlow -eq "none") { return }
+  # 回退向导自定义页控件 ID：选项 1300 起，文本框 1078。
+  Find-ByAutomationId "1300" | Out-Null
+  Assert-WindowIcon "custom"
+  Save-Screenshot "custom"
+  Toggle-Id "1300"
+  Invoke-Element (Find-ByAutomationId "1002")
+  Start-Sleep -Milliseconds 800
+  if ($CustomFlow -eq "variant") {
+    Set-TextBox "1078" "CI User"
+    Save-Screenshot "custom-text"
+    Invoke-Element (Find-ByAutomationId "1002")
+    Start-Sleep -Milliseconds 800
+    Invoke-Element (Find-ByAutomationId "1301")
+    Save-Screenshot "custom-radio"
+    Invoke-Element (Find-ByAutomationId "1002")
+    Start-Sleep -Milliseconds 800
+  }
+}
+
 # 启动安装包/卸载器。fallback 模式靠环境变量强制（仅测试用，见 docs/前端协议.md）。
 if ($Mode -like "*fallback") { $env:DROPKIT_FORCE_FALLBACK = "1" }
 $consoleBefore = Get-ConsoleWindowIds
@@ -248,7 +326,8 @@ try {
     } else { Invoke-Element $agree }
     Start-Sleep -Milliseconds 500
     Click-Id "NextButton" "license-agreed"      # 许可 -> 组件
-    Click-Id "NextButton" "components"          # 组件 -> 目录
+    Click-Id "NextButton" "components"          # 组件 -> 自定义页
+    Invoke-CustomPagesWinUI                     # 自定义页 -> 目录
     Set-TextBox "DirTextBox" $InstallDir
     Save-Screenshot "dir"
     Invoke-Element (Find-ByAutomationId "InstallButton")   # 开始安装
@@ -266,7 +345,8 @@ try {
     Assert-NoNewConsole $consoleBefore "welcome"
     Click-Id "1002" "welcome" 90                # 欢迎 -> 许可
     Click-Id "1002" "license"                   # 许可 -> 组件
-    Click-Id "1002" "components"                # 组件 -> 目录
+    Click-Id "1002" "components"                # 组件 -> 自定义页
+    Invoke-CustomPagesFallback                  # 自定义页 -> 目录
     Set-TextBox "1005" $InstallDir
     Save-Screenshot "dir"
     Invoke-Element (Find-ByAutomationId "1002")            # 开始安装

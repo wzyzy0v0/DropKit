@@ -46,6 +46,11 @@ public sealed class AppInfo
     /// 或 "bin\App.exe"），完成页「完成后启动」用。可选字段，旧协调
     /// 进程不下发时为空字符串，完成页不显示启动勾选。</summary>
     public string MainExe { get; init; } = "";
+
+    /// <summary>init.app.icon_path：协调进程解出的应用图标文件
+    /// （配置 [app] icon），窗口/任务栏图标与头部图用。可选字段，
+    /// 旧协调进程或无图标包为空字符串。</summary>
+    public string IconPath { get; init; } = "";
 }
 
 /// <summary>init.components[]：一个可勾选组件。</summary>
@@ -62,12 +67,21 @@ public sealed class ComponentInfo
     public ulong SizeBytes { get; init; }
 }
 
+/// <summary>init.custom_pages[].options[]：勾选/单选页的一个选项。</summary>
+public sealed class CustomPageOptionInfo
+{
+    public string Id { get; init; } = "";
+    public string Label { get; init; } = "";
+    public string Description { get; init; } = "";
+    public bool Default { get; init; }
+}
+
 /// <summary>
-/// init.custom_pages[]：一个自定义向导页。kind 先支持 info
-/// （标题 + 正文 + 上一步/下一步，组件页之后依次插入）；
-/// 不认识的 kind 在渲染时跳过该页，不报错、不占位。
-/// 将来加新 kind（如表单页）时先在这里扩字段，再在 MainWindow 渲染，
-/// 并给 hello 的 capabilities 加对应能力名后才算支持。
+/// init.custom_pages[]：一个自定义向导页（配置 [[ui.pages]]），
+/// 在组件页之后、目录页之前依次插入。kind：info 纯文本、
+/// text 单行输入、checkbox 多选、radio 单选；答案经
+/// install.options.answers 回传（text/radio 为字符串，
+/// checkbox 为选中选项 id 数组）。不认识的 kind 跳过该页。
 /// </summary>
 public sealed class CustomPageInfo
 {
@@ -75,10 +89,14 @@ public sealed class CustomPageInfo
     public string Title { get; init; } = "";
     public string Body { get; init; } = "";
     public string Kind { get; init; } = "";
+    public bool Required { get; init; }
+    public string Placeholder { get; init; } = "";
+    public string DefaultValue { get; init; } = "";
+    public IReadOnlyList<CustomPageOptionInfo> Options { get; init; } =
+        Array.Empty<CustomPageOptionInfo>();
 
-    /// <summary>本前端能渲染的 kind。目前只有 info。</summary>
     public bool IsSupportedKind =>
-        string.Equals(Kind, "info", StringComparison.OrdinalIgnoreCase);
+        Kind is "info" or "text" or "checkbox" or "radio";
 }
 
 /// <summary>
@@ -167,6 +185,7 @@ public sealed class InitData
                 Version = GetString(appEl, "version"),
                 Publisher = GetString(appEl, "publisher"),
                 MainExe = GetString(appEl, "main_exe"),
+                IconPath = GetString(appEl, "icon_path"),
             };
         }
 
@@ -279,12 +298,41 @@ public sealed class InitData
                 continue;
             }
 
+            var options = new List<CustomPageOptionInfo>();
+            if (item.TryGetProperty("options", out var optionsEl)
+                && optionsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var option in optionsEl.EnumerateArray())
+                {
+                    if (option.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+                    var optionId = GetString(option, "id");
+                    if (string.IsNullOrWhiteSpace(optionId))
+                    {
+                        continue;
+                    }
+                    options.Add(new CustomPageOptionInfo
+                    {
+                        Id = optionId,
+                        Label = GetString(option, "label"),
+                        Description = GetString(option, "description"),
+                        Default = GetBool(option, "default"),
+                    });
+                }
+            }
+
             pages.Add(new CustomPageInfo
             {
                 Id = GetString(item, "id"),
                 Title = GetString(item, "title"),
                 Body = GetString(item, "body"),
-                Kind = GetString(item, "kind").Trim(),
+                Kind = GetString(item, "kind").Trim().ToLowerInvariant(),
+                Required = GetBool(item, "required"),
+                Placeholder = GetString(item, "placeholder"),
+                DefaultValue = GetString(item, "default_value"),
+                Options = options,
             });
         }
 
@@ -346,4 +394,9 @@ public sealed class InstallOptions
     public required IReadOnlyList<string> Components { get; init; }
     public bool DesktopShortcut { get; init; }
     public bool StartMenuShortcut { get; init; }
+
+    /// <summary>自定义页答案，键为页 id；值是 string（text/radio）
+    /// 或 string[]（checkbox 选中选项 id）。</summary>
+    public IReadOnlyDictionary<string, object> Answers { get; init; } =
+        new Dictionary<string, object>();
 }

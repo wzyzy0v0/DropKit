@@ -117,6 +117,37 @@ jobs:
             throw "DisplayVersion 应为配置注入的 1.0.0，实际为 $($entry.DisplayVersion)"
           }
           Write-Host "卸载登记 OK: DisplayName=$($entry.DisplayName) DisplayVersion=$($entry.DisplayVersion)"
+          # 图标：DisplayIcon 指向安装目录 .dropkit\app.ico，文件与
+          # 配置图标一致；安装包与卸载器的 PE 图标是示例图标（绿底）。
+          if ($entry.DisplayIcon -notmatch '\\.dropkit\\app\.ico,0$') {
+            throw "DisplayIcon 应指向 .dropkit\app.ico,0，实际为 $($entry.DisplayIcon)"
+          }
+          $iconFile = Join-Path $env:INSTALL_DIR ".dropkit\app.ico"
+          if (-not (Test-Path $iconFile)) { throw "图标文件缺失: $iconFile" }
+          $iconHash = (Get-FileHash $iconFile).Hash
+          $srcHash = (Get-FileHash examples\hello-app\hello.ico).Hash
+          if ($iconHash -ne $srcHash) { throw "安装的图标文件与配置图标不一致" }
+          Add-Type -AssemblyName System.Drawing
+          foreach ($exe in @($env:SETUP_EXE, (Join-Path $env:INSTALL_DIR "uninstall.exe"))) {
+            $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+            if (-not $icon) { throw "提取不到 PE 图标: $exe" }
+            $bmp = $icon.ToBitmap()
+            $px = $bmp.GetPixel(2, 2)
+            Write-Host "PE 图标 $exe 采样像素: R=$($px.R) G=$($px.G) B=$($px.B)"
+            if (-not ($px.G -gt 100 -and $px.R -lt 80)) {
+              throw "PE 图标不是示例应用图标（应为绿底）: $exe"
+            }
+            $bmp.Dispose(); $icon.Dispose()
+          }
+          # 自定义页默认答案（静默安装）：extras 勾选 docs，写入状态文件。
+          $state = Get-Content (Join-Path $env:INSTALL_DIR ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if (@($state.answers.extras) -notcontains "docs") {
+            throw "静默安装默认答案应含 extras=[docs]，实际 $($state.answers | ConvertTo-Json -Compress)"
+          }
+          if (-not (Test-Path (Join-Path $env:INSTALL_DIR ".dropkit\answers.json"))) {
+            throw "answers.json 缺失"
+          }
+          Write-Host "图标与默认答案断言 OK"
 
       - name: 覆盖升级到 1.1.0
         run: |
@@ -441,6 +472,14 @@ jobs:
           Write-Host "发布目录文件清单:"
           $files | ForEach-Object { Write-Host "  $($_.FullName.Substring((Resolve-Path ui\publish).Path.Length + 1))" }
           "前端发布目录体积: $total bytes（$($files.Count) 个文件）" >> $env:GITHUB_STEP_SUMMARY
+          # 裁剪前基线 37,944,402 bytes；裁剪后必须明显小于基线，
+          # 且不带 PDB。守卫留足余量，只防裁剪被关掉/失效。
+          if ($files | Where-Object { $_.Extension -eq ".pdb" }) {
+            throw "前端发布目录不应带 .pdb"
+          }
+          if ($total -gt 32000000) {
+            throw "前端发布目录体积 $total bytes 未低于裁剪前基线 37944402"
+          }
           "stub 体积: $((Get-Item target\release\dropkit-stub.exe).Length) bytes" >> $env:GITHUB_STEP_SUMMARY
 
       - name: 确保 Windows App Runtime 2.7 已装（WinUI 前端依赖）
@@ -507,6 +546,15 @@ jobs:
           )) {
             if (-not (Test-Path $path)) { throw "GUI 安装后缺失: $path" }
           }
+          # 自定义页取消了说明文档：docs 文件不应装，答案应记录。
+          if (Test-Path (Join-Path $env:GUI_INSTALL_DIR "docs\hello.txt")) {
+            throw "自定义页取消 docs 后仍装了 docs\hello.txt"
+          }
+          $state = Get-Content (Join-Path $env:GUI_INSTALL_DIR ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if (@($state.answers.extras).Count -ne 0) {
+            throw "GUI 答案 extras 应为空，实际 $($state.answers | ConvertTo-Json -Compress)"
+          }
+          Write-Host "WinUI 自定义页答案断言 OK"
           # 开着安装文件夹卸载：界面进程已重定位到 %TEMP%，清理助手
           # 必须仍能把整个文件夹删干净（零残留断言在下面）。
           $shell = New-Object -ComObject Shell.Application
@@ -545,6 +593,14 @@ jobs:
           if (-not (Test-Path (Join-Path $env:FALLBACK_INSTALL_DIR "hello.txt"))) {
             throw "回退安装后缺失 hello.txt"
           }
+          if (Test-Path (Join-Path $env:FALLBACK_INSTALL_DIR "docs\hello.txt")) {
+            throw "回退自定义页取消 docs 后仍装了 docs\hello.txt"
+          }
+          $state = Get-Content (Join-Path $env:FALLBACK_INSTALL_DIR ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if (@($state.answers.extras).Count -ne 0) {
+            throw "回退 GUI 答案 extras 应为空，实际 $($state.answers | ConvertTo-Json -Compress)"
+          }
+          Write-Host "回退自定义页答案断言 OK"
           .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $env:FALLBACK_INSTALL_DIR "uninstall.exe") -InstallDir $env:FALLBACK_INSTALL_DIR -Mode uninstall-fallback -ScreenshotDir $env:SCREENSHOT_DIR
           $deadline = (Get-Date).AddSeconds(60)
           while ((Test-Path $env:FALLBACK_INSTALL_DIR) -and (Get-Date) -lt $deadline) {
@@ -587,6 +643,68 @@ jobs:
           }
           Remove-Item -Recurse -Force $env:GUI_INSTALL_DIR
           Write-Host "保留用户文件卸载 OK: 用户文件保留，程序与注册表全清"
+
+      - name: 自定义页变体包（文本 + 单选，双前端）
+        run: |
+          # 在示例配置后追加必填文本页与单选页，验证四种 kind 里
+          # 示例未覆盖的两种；单选完整版把 docs 组件选回来。
+          $variantSrc = Join-Path $env:RUNNER_TEMP "hello-app-variant"
+          Copy-Item -Recurse examples\hello-app $variantSrc
+          $toml = Join-Path $variantSrc "installer.toml"
+          @'
+
+          [[ui.pages]]
+          id = "owner"
+          kind = "text"
+          title = "使用人"
+          body = "填写使用人姓名。"
+          placeholder = "姓名"
+          required = true
+
+          [[ui.pages]]
+          id = "edition"
+          kind = "radio"
+          title = "版本选择"
+          body = "选择安装内容。"
+          default = "standard"
+
+          [[ui.pages.options]]
+          id = "standard"
+          label = "标准版"
+          description = "不含说明文档"
+
+          [[ui.pages.options]]
+          id = "with-docs"
+          label = "完整版"
+          description = "包含说明文档"
+          component = "docs"
+          '@ | Add-Content $toml
+          $variantSetup = Join-Path $env:RUNNER_TEMP "HelloSetup-variant.exe"
+          .\target\release\dropkit.exe build $toml --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out $variantSetup
+          if ($LASTEXITCODE -ne 0) { throw "变体包打包失败，退出码 $LASTEXITCODE" }
+          foreach ($mode in @("winui", "fallback")) {
+            $dir = Join-Path $env:RUNNER_TEMP "HelloAppVariant-$mode"
+            .\.github\scripts\gui-test.ps1 -SetupExe $variantSetup -InstallDir $dir -Mode $mode -ScreenshotDir $env:SCREENSHOT_DIR -ShotPrefix "variant-$mode-" -CustomFlow variant
+            $state = Get-Content (Join-Path $dir ".dropkit\state.json") -Raw | ConvertFrom-Json
+            if ($state.answers.owner -ne "CI User") {
+              throw "变体包 $mode 文本答案应为 CI User，实际 $($state.answers.owner)"
+            }
+            if ($state.answers.edition -ne "with-docs") {
+              throw "变体包 $mode 单选答案应为 with-docs，实际 $($state.answers.edition)"
+            }
+            if (@($state.answers.extras).Count -ne 0) {
+              throw "变体包 $mode 勾选答案 extras 应为空"
+            }
+            if (-not (Test-Path (Join-Path $dir "docs\hello.txt"))) {
+              throw "变体包 $mode 单选完整版后 docs 应装回"
+            }
+            Write-Host "变体包 $mode 自定义页断言 OK"
+            $p = Start-Process (Join-Path $dir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+            if ($p.ExitCode -ne 0) { throw "变体包 $mode 卸载失败，退出码 $($p.ExitCode)" }
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $dir) { throw "变体包 $mode 卸载后文件夹残留: $dir" }
+          }
 
       - name: CLI 输出保留（windows 子系统 + AttachConsole）
         run: |
@@ -692,6 +810,16 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "打包器自动化生成失败，退出码 $($p.ExitCode)" }
           if (-not (Test-Path $builtSetup)) { throw "打包器未生成安装包: $builtSetup" }
           Write-Host "打包器生成安装包: $((Get-Item $builtSetup).Length) bytes"
+          # 打包器图标字段：生成的安装包 PE 图标应为示例图标（绿底）。
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($builtSetup)
+          $bmp = $icon.ToBitmap()
+          $px = $bmp.GetPixel(2, 2)
+          Write-Host "打包器安装包 PE 图标采样像素: R=$($px.R) G=$($px.G) B=$($px.B)"
+          if (-not ($px.G -gt 100 -and $px.R -lt 80)) {
+            throw "打包器生成的安装包图标不是示例应用图标"
+          }
+          $bmp.Dispose(); $icon.Dispose()
           $p = Start-Process $builtSetup -Wait -PassThru -ArgumentList @(
             "/silent", "`"/dir=$builderDir`"")
           if ($p.ExitCode -ne 0) { throw "打包器生成的安装包静默安装失败，退出码 $($p.ExitCode)" }
