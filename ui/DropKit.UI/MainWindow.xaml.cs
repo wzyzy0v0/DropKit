@@ -710,9 +710,7 @@ public sealed partial class MainWindow : Window
         WelcomeTitle.Text = _strings.Get(IsUninstall ? "uninstall_title" : "welcome_title", app);
         WelcomeBody.Text = _strings.Get(IsUninstall ? "uninstall_body" : "welcome_body", app);
         KeepDataPanel.Visibility = VisibleIf(IsUninstall);
-        NotesPanel.Visibility = VisibleIf(!IsUninstall);
         KeepDataCheckBox.Content = _strings.Get("keep_user_data", app);
-        KeepDataHint.Text = _strings.Get("keep_user_data_hint", app);
 
         // 欢迎页信息卡：缺哪项藏哪行；预计占用只在协调进程下发了
         // install_size_bytes（> 0）时显示，不编数字。
@@ -728,22 +726,14 @@ public sealed partial class MainWindow : Window
         SetInfoRow(InfoDirLabel, InfoDirValue,
             _strings.Get(IsUninstall ? "info_install_dir" : "info_dir", app), _init?.DefaultDir);
 
-        NotesTitle.Text = _strings.Get("notes_title", app);
-        NoteAdminText.Text = _strings.Get("note_admin", app);
-        NoteRollbackText.Text = _strings.Get("note_rollback", app);
-        NoteUninstallText.Text = _strings.Get("note_uninstall", app);
 
         LicenseTitle.Text = _strings.Get("license_title", app);
-        LicenseHint.Text = _strings.Get("license_body_hint", app);
         AgreeCheckBox.Content = _strings.Get("agree", app);
 
         ComponentsTitle.Text = _strings.Get("components_title", app);
-        ComponentsHint.Text = _strings.Get("components_hint", app);
 
         DirTitle.Text = _strings.Get("dir_title", app);
-        DirHint.Text = _strings.Get("dir_hint", app);
         DirLabel.Text = _strings.Get("dir_label", app);
-        AdminHintText.Text = _strings.Get("admin_hint", app);
         ShortcutsTitle.Text = _strings.Get("shortcuts_title", app);
         DesktopShortcutCheckBox.Content = _strings.Get("desktop_shortcut", app);
         StartMenuShortcutCheckBox.Content = _strings.Get("start_menu_shortcut", app);

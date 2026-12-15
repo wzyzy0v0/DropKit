@@ -769,44 +769,17 @@ impl State {
         };
         set_text(self.control(IDC_TITLE), &title);
         let subtitle = match (page, self.zh()) {
-            (Page::Welcome, true) if uninstall => "卸载前先确认下面的信息。",
-            (Page::Welcome, false) if uninstall => "Check the details below before uninstalling.",
-            (Page::Welcome, true) => "安装前先确认下面的信息。",
-            (Page::Welcome, false) => "Check the details below before installing.",
-            (Page::License, true) => "阅读后点击「下一步」继续。",
-            (Page::License, false) => "Read the agreement, then choose Next.",
-            (Page::Components, true) => "选择要安装的组件和快捷方式。",
-            (Page::Components, false) => "Choose components and shortcuts.",
-            (Page::Directory, true) => "选择安装位置。",
-            (Page::Directory, false) => "Choose where to install.",
-            (Page::Installing, true) if uninstall => "正在删除文件，请不要关闭窗口。",
-            (Page::Installing, false) if uninstall => {
-                "Removing files. Please keep this window open."
+            (Page::Installing, true) => "请不要关闭窗口。",
+            (Page::Installing, false) => "Do not close this window.",
+            (Page::Done, true) if !self.done_success && uninstall => {
+                "部分内容未能删除，详情见日志。"
             }
-            (Page::Installing, true) => "正在写入文件，请不要关闭窗口。",
-            (Page::Installing, false) => "Writing files. Please keep this window open.",
-            (Page::Done, true) => {
-                if self.done_success && uninstall {
-                    "可以关闭卸载程序了。"
-                } else if self.done_success {
-                    "可以关闭安装程序了。"
-                } else if uninstall {
-                    "部分内容未能删除，详情见日志。"
-                } else {
-                    "改动已回滚，没有留下半成品。"
-                }
+            (Page::Done, true) if !self.done_success => "已回滚。",
+            (Page::Done, false) if !self.done_success && uninstall => {
+                "Some items could not be removed; see the log."
             }
-            (Page::Done, false) => {
-                if self.done_success && uninstall {
-                    "You can close the uninstaller now."
-                } else if self.done_success {
-                    "You can close the installer now."
-                } else if uninstall {
-                    "Some items could not be removed; see the log."
-                } else {
-                    "Changes were rolled back."
-                }
-            }
+            (Page::Done, false) if !self.done_success => "Changes were rolled back.",
+            _ => "",
         };
         set_text(self.control(IDC_SUBTITLE), subtitle);
         self.refresh_steps();
@@ -1724,24 +1697,6 @@ fn create_controls(state: &mut State) {
         INNER_W,
         22,
         IDC_DIR_SIZE,
-    );
-    let note = if state.zh() {
-        "安装到系统目录需要管理员权限，点击「安装」后会弹出系统确认。"
-    } else {
-        "Installing to a system folder needs administrator rights; Windows will ask for confirmation."
-    };
-    create_control(
-        state,
-        Some(Page::Directory),
-        "STATIC",
-        note,
-        WINDOW_STYLE(0),
-        FontKind::Small,
-        INNER_X,
-        CONTENT_TOP + 116,
-        INNER_W,
-        48,
-        IDC_DIR_NOTE,
     );
 
     // Installing: big centred percent, centred status, progress

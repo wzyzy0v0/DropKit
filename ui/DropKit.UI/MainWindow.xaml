@@ -150,60 +150,15 @@
                                            Style="{StaticResource InfoValueTextStyle}" />
                             </Grid>
 
-                            <Border Height="1"
-                                    Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-
-                            <!-- 卸载确认：保留用户文件选项（仅卸载模式显示，
-                                 代替下面的安装须知）。 -->
-                            <StackPanel x:Name="KeepDataPanel" Spacing="6"
+                            <!-- 卸载确认：保留用户文件选项（仅卸载模式显示）。 -->
+                            <StackPanel x:Name="KeepDataPanel" Spacing="12"
                                         Visibility="Collapsed">
+                                <Border Height="1"
+                                        Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
                                 <CheckBox x:Name="KeepDataCheckBox"
                                           AutomationProperties.AutomationId="KeepDataCheckBox" />
-                                <TextBlock x:Name="KeepDataHint" FontSize="12" LineHeight="17"
-                                           Style="{StaticResource SecondaryTextStyle}" />
                             </StackPanel>
 
-                            <!-- 安装须知：紧凑列表，线性图标 + 文字。 -->
-                            <StackPanel x:Name="NotesPanel" Spacing="6">
-                                <TextBlock x:Name="NotesTitle"
-                                           Style="{StaticResource FieldLabelTextStyle}" />
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="22" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <FontIcon Grid.Column="0" Glyph="&#xEA18;"
-                                              FontSize="13" Style="{StaticResource NoteIconStyle}"
-                                              HorizontalAlignment="Left"
-                                              VerticalAlignment="Top" Margin="0,2,0,0" />
-                                    <TextBlock x:Name="NoteAdminText" Grid.Column="1" FontSize="12" LineHeight="17"
-                                               Style="{StaticResource SecondaryTextStyle}" />
-                                </Grid>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="22" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <FontIcon Grid.Column="0" Glyph="&#xE81C;"
-                                              FontSize="13" Style="{StaticResource NoteIconStyle}"
-                                              HorizontalAlignment="Left"
-                                              VerticalAlignment="Top" Margin="0,2,0,0" />
-                                    <TextBlock x:Name="NoteRollbackText" Grid.Column="1" FontSize="12" LineHeight="17"
-                                               Style="{StaticResource SecondaryTextStyle}" />
-                                </Grid>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="22" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <FontIcon Grid.Column="0" Glyph="&#xE713;"
-                                              FontSize="13" Style="{StaticResource NoteIconStyle}"
-                                              HorizontalAlignment="Left"
-                                              VerticalAlignment="Top" Margin="0,2,0,0" />
-                                    <TextBlock x:Name="NoteUninstallText" Grid.Column="1" FontSize="12" LineHeight="17"
-                                               Style="{StaticResource SecondaryTextStyle}" />
-                                </Grid>
-                            </StackPanel>
                         </StackPanel>
                     </ScrollViewer>
 
@@ -218,9 +173,7 @@
                         </Grid.RowDefinitions>
                         <TextBlock x:Name="LicenseTitle" Grid.Row="0"
                                    Style="{StaticResource PageTitleTextStyle}" />
-                        <TextBlock x:Name="LicenseHint" Grid.Row="1" Margin="0,6,0,12"
-                                   Style="{StaticResource SecondaryTextStyle}" />
-                        <TextBox x:Name="LicenseTextBox" Grid.Row="2"
+                        <TextBox x:Name="LicenseTextBox" Grid.Row="1" Margin="0,12,0,0"
                                  IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
                                  FontSize="13" Padding="14,12,14,12"
                                  Background="Transparent"
@@ -230,7 +183,7 @@
                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  AutomationProperties.AutomationId="LicenseTextBox" />
-                        <CheckBox x:Name="AgreeCheckBox" Grid.Row="3" Margin="0,12,0,0"
+                        <CheckBox x:Name="AgreeCheckBox" Grid.Row="2" Margin="0,12,0,0"
                                   AutomationProperties.AutomationId="AgreeCheckBox" />
                     </Grid>
 
@@ -245,13 +198,11 @@
                         </Grid.RowDefinitions>
                         <TextBlock x:Name="ComponentsTitle" Grid.Row="0"
                                    Style="{StaticResource PageTitleTextStyle}" />
-                        <TextBlock x:Name="ComponentsHint" Grid.Row="1" Margin="0,6,0,12"
-                                   Style="{StaticResource SecondaryTextStyle}" />
-                        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto"
+                        <ScrollViewer Grid.Row="1" Margin="0,12,0,0" VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled">
                             <StackPanel x:Name="ComponentsPanel" />
                         </ScrollViewer>
-                        <Border x:Name="ComponentsSummaryBar" Grid.Row="3" Margin="0,8,0,0"
+                        <Border x:Name="ComponentsSummaryBar" Grid.Row="2" Margin="0,8,0,0"
                                 Padding="0,12,0,0"
                                 BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                                 BorderThickness="0,1,0,0" Visibility="Collapsed">
@@ -288,12 +239,8 @@
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled">
                         <StackPanel Padding="{StaticResource PagePadding}" Spacing="12">
-                            <StackPanel Spacing="2">
-                                <TextBlock x:Name="DirTitle"
-                                           Style="{StaticResource PageTitleTextStyle}" />
-                                <TextBlock x:Name="DirHint"
-                                           Style="{StaticResource SecondaryTextStyle}" />
-                            </StackPanel>
+                            <TextBlock x:Name="DirTitle"
+                                       Style="{StaticResource PageTitleTextStyle}" />
 
                             <StackPanel Spacing="6">
                                 <TextBlock x:Name="DirLabel"
@@ -328,18 +275,6 @@
                                               HorizontalAlignment="Left"
                                               VerticalAlignment="Top" Margin="0,2,0,0" />
                                     <TextBlock x:Name="DirSizeText" Grid.Column="1"
-                                               Style="{StaticResource SecondaryTextStyle}" />
-                                </Grid>
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="26" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <FontIcon Grid.Column="0" Glyph="&#xEA18;"
-                                              Style="{StaticResource NoteIconStyle}"
-                                              HorizontalAlignment="Left"
-                                              VerticalAlignment="Top" Margin="0,2,0,0" />
-                                    <TextBlock x:Name="AdminHintText" Grid.Column="1"
                                                Style="{StaticResource SecondaryTextStyle}" />
                                 </Grid>
                             </StackPanel>
