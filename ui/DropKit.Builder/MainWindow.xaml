@@ -66,7 +66,7 @@
                                          Header="主程序" PlaceholderText="MyApp.exe"
                                          AutomationProperties.AutomationId="MainExeBox" />
                                 <TextBox x:Name="InstallDirBox" Grid.Row="2" Grid.Column="1"
-                                         Header="安装目录" PlaceholderText="{ProgramFiles}\My App"
+                                         Header="安装目录" PlaceholderText="{} {ProgramFiles}\My App"
                                          AutomationProperties.AutomationId="InstallDirBox" />
                                 <TextBox x:Name="IconBox" Grid.Row="3" Grid.Column="0"
                                          Header="图标文件" PlaceholderText="可选，.ico / .png 路径"
