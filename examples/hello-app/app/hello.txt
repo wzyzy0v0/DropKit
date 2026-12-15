@@ -1,0 +1,6 @@
+Hello from DropKit example app.
+
+This file is the whole "application" for the hello-app example.
+It gets packed into HelloSetup.exe, installed to the target directory,
+and removed again on uninstall. The CI workflow uses it to verify
+install, upgrade, downgrade refusal, rollback, and clean uninstall.

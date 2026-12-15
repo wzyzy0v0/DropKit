@@ -1,0 +1,173 @@
+# DropKit 示例配置：Hello App
+#
+# 打包（在仓库根目录执行，先 cargo build --release）：
+#   .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --out HelloSetup.exe
+#
+# 字段的完整说明见 docs/配置schema.md。这个例子故意把组件、快捷方式、
+# 文件关联、URL 协议、自启动都写上了，方便对照；真实应用按需删减。
+
+# 配置 schema 版本，不写默认 1；比打包工具支持的版本新会明确报错。
+schema_version = 1
+
+[app]
+name = "Hello App"
+# 版本号写在这里，打包时注入安装包和卸载登记，代码里不写死。
+# 覆盖升级时把这里改大；改小了再装会被当成降级拒绝（除非加 /allow-downgrade）。
+version = "1.0.0"
+publisher = "Example"
+# 应用唯一标识，发布后不要改，改了会被当成另一个应用、没法覆盖升级。
+id = "com.example.hello-app"
+# 默认安装目录，{ProgramFiles} 是占位符；不写的话默认就是 {ProgramFiles}\<name>。
+# 安装时用 /dir=PATH 可以覆盖。
+install_dir = "{ProgramFiles}\\Hello App"
+# 主程序相对安装目录的路径。示例应用只有一个文本文件，所以写它；
+# 真实应用这里写自己的 exe，比如 "HelloApp.exe"。
+main_exe = "hello.txt"
+
+# 组件：用户安装时可以勾选（Phase 1 用 /components=docs 这种参数选）。
+# required = true 的组件不许取消，始终会装。
+[[components]]
+id = "core"
+title = "核心文件"
+description = "应用本体，必须安装"
+required = true
+default = true
+
+[[components]]
+id = "docs"
+title = "说明文档"
+description = "一份示例文档，不装也不影响使用"
+required = false
+default = true
+# 勾选 docs 会自动带上它依赖的 core（core 本来就是必填，这里只是演示写法）。
+depends_on = ["core"]
+# 条件安装预留字段：只支持 arch=x64 / arch=arm64 / os=windows 这种简单判断，
+# 不匹配的机器上该组件不会装。下面这行保持注释，打开后在 arm64 机器上 docs 不装。
+# condition = "arch=x64"
+
+# 要装的文件。source 相对本配置文件所在目录，dest 相对安装目录。
+# component 写组件 id，文件就跟随组件装或不装；不写则属于核心、始终安装。
+[[files]]
+source = "app/hello.txt"
+dest = "hello.txt"
+component = "core"
+
+# 同一个源文件也可以装到两个位置，这里演示 docs 组件的文件。
+[[files]]
+source = "app/hello.txt"
+dest = "docs/hello.txt"
+component = "docs"
+
+# 快捷方式。location 只能是 desktop（公共桌面）或 start_menu（公共开始菜单）。
+# per-machine 安装走公共目录，所有用户都能看到。target 相对安装目录。
+[[shortcuts]]
+name = "Hello App"
+target = "hello.txt"
+location = "desktop"
+
+[[shortcuts]]
+name = "Hello App"
+target = "hello.txt"
+location = "start_menu"
+
+# 文件关联：双击 .hello 文件时用主程序打开。
+# prog_id 是注册表里关联指向的标识，发布后尽量不要改。
+[[associations]]
+extension = ".hello"
+prog_id = "HelloApp.Document"
+description = "Hello 文档"
+
+# URL 协议：浏览器里打开 helloapp://... 时唤起主程序。
+[[protocols]]
+scheme = "helloapp"
+description = "Hello App 协议"
+
+# 开机自启动。示例里关着（enabled = false），改成 true 才会写注册表 Run 键。
+# per-machine 安装写的是 HKLM，所有用户登录都会启动，真实应用慎用。
+[autostart]
+enabled = false
+name = "Hello App"
+target = "hello.txt"
+# args = "--minimized"
+
+# 依赖项：Phase 1 仅 schema 占位，只解析校验、不会真的下载安装。
+# 下面是写法示例，保持注释状态；后续阶段启用时再打开。
+# [[dependencies]]
+# id = "webview2"
+# name = "Microsoft Edge WebView2 Runtime"
+# url = "https://example.com/webview2-setup.exe"
+# silent_args = "/silent /install"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# 图形向导（Phase 2）：双击安装包时显示。
+# mode = "auto"：包里带了 WinUI 前端（打包时加 --ui-dir）且机器上有
+#   Windows App Runtime 就用 WinUI 界面，否则用原生回退向导。
+# mode = "fallback"：永远用原生回退向导。mode = "none"：无界面，双击等同控制台安装。
+# license 指向许可文本文件（相对本配置文件），打包时读进包里供许可页显示。
+[ui]
+mode = "auto"
+license = "license.txt"
+# 进度页最短展示时长（毫秒）：示例包很小、装得飞快，设 4000 让进度
+# 百分比平滑走完约 4 秒再进完成页。只影响界面呈现，不拖慢实际安装；
+# 静默模式不受影响。不写默认 3500，写 0 关闭。
+min_progress_ms = 4000
+
+# 更新 feed 预留（Phase 4 才生效，现在只解析校验、不联网）：
+# [update]
+# feed_url = "https://example.com/hello-app/feed.json"
+# channel = "stable"
+
+# 扩展命名空间：[extensions] 下可以放任意键值供未来/第三方扩展，
+# 不会因未知字段报错，会原样进安装包 manifest。其他位置的未知字段仍报错防拼写错误。
+# [extensions]
+# vendor_flag = true
+
+# 多语言文案：向导界面取用，缺的键用内置中英默认文案。
+# {app} / {version} / {dir} 是占位符，显示时替换。
+[strings.zh-CN]
+welcome_title = "欢迎安装 {app}"
+welcome_body = "即将把 {app} {version} 安装到这台电脑。点击「下一步」继续。"
+license_title = "许可协议"
+components_title = "选择组件"
+dir_title = "选择安装目录"
+installing_title = "正在安装"
+done_title = "安装完成"
+done_body = "{app} {version} 已安装到 {dir}。"
+back = "上一步"
+next = "下一步"
+install = "安装"
+finish = "完成"
+cancel = "取消"
+browse = "浏览…"
+uninstall_title = "卸载 {app}"
+uninstall_body = "将从这台电脑删除 {app} {version} 的程序文件、快捷方式和注册表项。点击「卸载」继续。"
+uninstall = "卸载"
+keep_user_data = "保留安装目录中的用户文件"
+uninstalling_title = "正在卸载"
+uninstall_done_title = "卸载完成"
+uninstall_done_body = "{app} {version} 已卸载，程序文件、快捷方式与注册表项已清除，不留残留。"
+uninstall_failed_title = "卸载未完成"
+
+[strings.en-US]
+welcome_title = "Welcome to {app} Setup"
+welcome_body = "This will install {app} {version} on this computer. Click Next to continue."
+license_title = "License Agreement"
+components_title = "Choose Components"
+dir_title = "Choose Install Folder"
+installing_title = "Installing"
+done_title = "Installation Complete"
+done_body = "{app} {version} was installed to {dir}."
+back = "Back"
+next = "Next"
+install = "Install"
+finish = "Finish"
+cancel = "Cancel"
+browse = "Browse..."
+uninstall_title = "Uninstall {app}"
+uninstall_body = "This will remove {app} {version} program files, shortcuts and registry entries from this computer. Choose Uninstall to continue."
+uninstall = "Uninstall"
+keep_user_data = "Keep user files in the install folder"
+uninstalling_title = "Uninstalling"
+uninstall_done_title = "Uninstall Complete"
+uninstall_done_body = "{app} {version} has been uninstalled. Program files, shortcuts and registry entries are removed with nothing left behind."
+uninstall_failed_title = "Uninstall did not finish"

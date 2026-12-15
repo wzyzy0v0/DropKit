@@ -1,0 +1,666 @@
+//! Package format: stub executable + payload + manifest + footer.
+//!
+//! Layout:
+//! ```text
+//! [ stub exe ][ per-file zstd blobs ][ manifest JSON ][ 32-byte footer ]
+//! footer = magic "DROPKIT!" (8) | manifest_offset u64 LE | manifest_len u64 LE
+//!          | format_version u32 LE | reserved u32
+//! ```
+//! Each file is compressed independently (never solid) so Phase 4 delta
+//! updates can reuse/replace individual files.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::config::InstallerSpec;
+use crate::error::{Error, Result};
+
+pub const MAGIC: &[u8; 8] = b"DROPKIT!";
+pub const FOOTER_LEN: u64 = 32;
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ManifestFile {
+    /// Destination path relative to the install dir, '/' separated.
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Offset relative to `payload_offset`.
+    pub offset: u64,
+    pub compressed_size: u64,
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+/// WinUI front end packed alongside the payload (Phase 2). Files use the
+/// same per-file zstd + sha256 format as application files and share the
+/// payload area; `offset` is relative to `payload_offset` as usual.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ManifestFrontend {
+    /// Front-end executable relative to the extracted UI directory,
+    /// e.g. `DropKit.UI.exe`.
+    pub exe: String,
+    /// Windows App SDK major.minor the front end was built against
+    /// (e.g. `2.7`); the coordinator only launches it when the matching
+    /// framework package is registered. Empty in older packages.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime_version: String,
+    pub files: Vec<ManifestFile>,
+}
+
+impl ManifestFrontend {
+    pub fn raw_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    pub fn compressed_size(&self) -> u64 {
+        self.files.iter().map(|f| f.compressed_size).sum()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub spec: InstallerSpec,
+    pub payload_offset: u64,
+    pub files: Vec<ManifestFile>,
+    /// Absent in Phase 1 packages and in pure-silent packages; a new stub
+    /// reading an old package simply sees `None` and uses the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend: Option<ManifestFrontend>,
+    /// License text read at pack time from `[ui] license`, for the
+    /// wizard license page. Absent when no license was configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_text: Option<String>,
+}
+
+/// Where the pack CLI found the front-end publish directory.
+#[derive(Debug, Clone)]
+pub struct FrontendSource {
+    pub dir: PathBuf,
+    /// Executable name inside `dir`, e.g. `DropKit.UI.exe`.
+    pub exe: String,
+    /// Windows App SDK major.minor, e.g. `2.7`.
+    pub runtime_version: String,
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Expand config file entries into (source path on disk, dest relative path,
+/// component). Directory sources are walked recursively, sorted for
+/// reproducible packages.
+pub fn collect_files(
+    spec: &InstallerSpec,
+    base_dir: &Path,
+) -> Result<Vec<(PathBuf, String, Option<String>)>> {
+    let mut out = Vec::new();
+    for entry in &spec.files {
+        let source = base_dir.join(&entry.source);
+        if !source.exists() {
+            return Err(Error::Config(vec![format!(
+                "files.source '{}' does not exist (looked at {})",
+                entry.source,
+                source.display()
+            )]));
+        }
+        if source.is_file() {
+            let dest = match &entry.dest {
+                Some(d) => normalize_rel(d),
+                None => source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            };
+            out.push((source, dest, entry.component.clone()));
+        } else {
+            let dest_root = entry.dest.as_deref().map(normalize_rel).unwrap_or_default();
+            let mut found = Vec::new();
+            walk_dir(&source, &source, &mut found)?;
+            found.sort();
+            for (disk, rel) in found {
+                let dest = if dest_root.is_empty() {
+                    rel
+                } else {
+                    format!("{dest_root}/{rel}")
+                };
+                out.push((disk, dest, entry.component.clone()));
+            }
+        }
+    }
+    // Duplicate destinations would make install/rollback ambiguous.
+    let mut seen = std::collections::HashSet::new();
+    for (_, dest, _) in &out {
+        if !seen.insert(dest.to_lowercase()) {
+            return Err(Error::Config(vec![format!(
+                "duplicate destination path '{dest}' in package"
+            )]));
+        }
+        if !crate::config::is_safe_relative(dest) {
+            return Err(Error::Config(vec![format!(
+                "destination path '{dest}' is not a safe relative path"
+            )]));
+        }
+    }
+    Ok(out)
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            walk_dir(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((path, rel));
+        }
+        // Symlinks are skipped on purpose: an installer payload should be
+        // plain files, and following links invites path escapes at pack time.
+    }
+    Ok(())
+}
+
+pub fn normalize_rel(p: &str) -> String {
+    p.replace('\\', "/").trim_matches('/').to_string()
+}
+
+/// Expand a front-end publish directory into (source path, relative path)
+/// pairs, sorted for reproducible packages. The executable must be one of
+/// the collected files so a typo'd `--ui-exe` fails at pack time, not on
+/// the user's machine.
+pub fn collect_frontend_files(source: &FrontendSource) -> Result<Vec<(PathBuf, String)>> {
+    if !source.dir.is_dir() {
+        return Err(Error::Config(vec![format!(
+            "ui directory '{}' does not exist or is not a directory",
+            source.dir.display()
+        )]));
+    }
+    let exe = normalize_rel(&source.exe);
+    if !crate::config::is_safe_relative(&exe) {
+        return Err(Error::Config(vec![format!(
+            "ui executable '{}' must be a safe relative path",
+            source.exe
+        )]));
+    }
+    let mut found = Vec::new();
+    walk_dir(&source.dir, &source.dir, &mut found)?;
+    found.sort();
+    if found.is_empty() {
+        return Err(Error::Config(vec![format!(
+            "ui directory '{}' contains no files",
+            source.dir.display()
+        )]));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (_, rel) in &found {
+        if !seen.insert(rel.to_lowercase()) {
+            return Err(Error::Config(vec![format!(
+                "duplicate front-end path '{rel}' (case-insensitive)"
+            )]));
+        }
+        if !crate::config::is_safe_relative(rel) {
+            return Err(Error::Config(vec![format!(
+                "front-end path '{rel}' is not a safe relative path"
+            )]));
+        }
+    }
+    if !found.iter().any(|(_, rel)| rel == &exe) {
+        return Err(Error::Config(vec![format!(
+            "ui executable '{exe}' not found in '{}' ({} file(s) present)",
+            source.dir.display(),
+            found.len()
+        )]));
+    }
+    Ok(found)
+}
+
+/// Read the `[ui] license` text (relative to the config directory) so it
+/// can be embedded in the manifest. `Ok(None)` when not configured.
+pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option<String>> {
+    match &spec.ui.license {
+        None => Ok(None),
+        Some(rel) => {
+            let path = base_dir.join(rel);
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                Error::Config(vec![format!(
+                    "ui.license '{rel}' cannot be read ({}): {e}",
+                    path.display()
+                )])
+            })?;
+            Ok(Some(text))
+        }
+    }
+}
+
+/// Build a complete setup package: stub bytes with payload appended.
+pub fn build_package(
+    spec: &InstallerSpec,
+    base_dir: &Path,
+    stub_bytes: &[u8],
+    zstd_level: i32,
+) -> Result<Vec<u8>> {
+    build_package_with_frontend(spec, base_dir, stub_bytes, zstd_level, None)
+}
+
+/// Like [`build_package`], optionally packing a WinUI front end from a
+/// publish directory into the manifest `frontend` section.
+pub fn build_package_with_frontend(
+    spec: &InstallerSpec,
+    base_dir: &Path,
+    stub_bytes: &[u8],
+    zstd_level: i32,
+    frontend: Option<&FrontendSource>,
+) -> Result<Vec<u8>> {
+    spec.validate()?;
+    let collected = collect_files(spec, base_dir)?;
+    let license_text = read_license_text(spec, base_dir)?;
+    let payload_offset = stub_bytes.len() as u64;
+    let mut out = Vec::with_capacity(stub_bytes.len() + 64 * 1024);
+    out.extend_from_slice(stub_bytes);
+
+    let mut files = Vec::new();
+    let mut offset: u64 = 0;
+    for (disk, dest, component) in collected {
+        let data = std::fs::read(&disk)?;
+        let compressed = zstd::encode_all(&data[..], zstd_level)
+            .map_err(|e| Error::Payload(format!("zstd compress {}: {e}", disk.display())))?;
+        files.push(ManifestFile {
+            path: dest,
+            size: data.len() as u64,
+            sha256: sha256_hex(&data),
+            offset,
+            compressed_size: compressed.len() as u64,
+            component,
+        });
+        offset += compressed.len() as u64;
+        out.extend_from_slice(&compressed);
+    }
+
+    let frontend = match frontend {
+        None => None,
+        Some(source) => {
+            let mut ui_files = Vec::new();
+            for (disk, rel) in collect_frontend_files(source)? {
+                let data = std::fs::read(&disk)?;
+                let compressed = zstd::encode_all(&data[..], zstd_level).map_err(|e| {
+                    Error::Payload(format!("zstd compress {}: {e}", disk.display()))
+                })?;
+                ui_files.push(ManifestFile {
+                    path: rel,
+                    size: data.len() as u64,
+                    sha256: sha256_hex(&data),
+                    offset,
+                    compressed_size: compressed.len() as u64,
+                    component: None,
+                });
+                offset += compressed.len() as u64;
+                out.extend_from_slice(&compressed);
+            }
+            Some(ManifestFrontend {
+                exe: normalize_rel(&source.exe),
+                runtime_version: source.runtime_version.clone(),
+                files: ui_files,
+            })
+        }
+    };
+
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        spec: spec.clone(),
+        payload_offset,
+        files,
+        frontend,
+        license_text,
+    };
+    let manifest_json = serde_json::to_vec(&manifest)
+        .map_err(|e| Error::Payload(format!("manifest serialize: {e}")))?;
+    let manifest_offset = out.len() as u64;
+    out.extend_from_slice(&manifest_json);
+
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&manifest_offset.to_le_bytes());
+    out.extend_from_slice(&(manifest_json.len() as u64).to_le_bytes());
+    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    Ok(out)
+}
+
+/// An opened package file (usually the running setup executable itself).
+pub struct Package {
+    pub manifest: Manifest,
+    file: File,
+}
+
+impl Package {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path)
+            .map_err(|e| Error::Payload(format!("cannot open package {}: {e}", path.display())))?;
+        let total = file.metadata()?.len();
+        if total < FOOTER_LEN {
+            return Err(Error::Payload(
+                "file too small to contain a DropKit payload".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(total - FOOTER_LEN))?;
+        let mut footer = [0u8; 32];
+        file.read_exact(&mut footer)?;
+        if &footer[0..8] != MAGIC {
+            return Err(Error::Payload(
+                "no DropKit payload found (bad footer magic); this stub was not packaged".into(),
+            ));
+        }
+        let manifest_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let manifest_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        let format_version = u32::from_le_bytes(footer[24..28].try_into().unwrap());
+        if format_version != FORMAT_VERSION {
+            return Err(Error::Payload(format!(
+                "unsupported package format version {format_version} (this installer understands {FORMAT_VERSION})"
+            )));
+        }
+        let manifest_end = manifest_offset
+            .checked_add(manifest_len)
+            .ok_or_else(|| Error::Payload("manifest bounds overflow".into()))?;
+        if manifest_end > total - FOOTER_LEN {
+            return Err(Error::Payload("manifest extends past end of file".into()));
+        }
+        file.seek(SeekFrom::Start(manifest_offset))?;
+        let mut buf = vec![0u8; manifest_len as usize];
+        file.read_exact(&mut buf)?;
+        let manifest: Manifest = serde_json::from_slice(&buf)
+            .map_err(|e| Error::Payload(format!("manifest parse error: {e}")))?;
+        if manifest.payload_offset > manifest_offset {
+            return Err(Error::Payload("payload offset out of bounds".into()));
+        }
+        manifest.spec.validate()?;
+        if let Some(frontend) = &manifest.frontend {
+            // A tampered manifest must not be able to make the coordinator
+            // extract front-end files outside the temp UI directory.
+            if !crate::config::is_safe_relative(&frontend.exe)
+                || !frontend.files.iter().any(|f| f.path == frontend.exe)
+            {
+                return Err(Error::Payload(format!(
+                    "manifest frontend.exe '{}' is not one of the packed front-end files",
+                    frontend.exe
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for f in &frontend.files {
+                if !crate::config::is_safe_relative(&f.path) || !seen.insert(f.path.to_lowercase())
+                {
+                    return Err(Error::Payload(format!(
+                        "manifest frontend file '{}' is unsafe or duplicated",
+                        f.path
+                    )));
+                }
+            }
+        }
+        Ok(Package { manifest, file })
+    }
+
+    /// Read, decompress and hash-verify one payload file.
+    pub fn read_file(&mut self, entry: &ManifestFile) -> Result<Vec<u8>> {
+        let start = self
+            .manifest
+            .payload_offset
+            .checked_add(entry.offset)
+            .ok_or_else(|| Error::Payload("file offset overflow".into()))?;
+        self.file.seek(SeekFrom::Start(start))?;
+        let mut compressed = vec![0u8; entry.compressed_size as usize];
+        self.file
+            .read_exact(&mut compressed)
+            .map_err(|e| Error::Payload(format!("cannot read payload for {}: {e}", entry.path)))?;
+        let data = zstd::decode_all(&compressed[..])
+            .map_err(|e| Error::Payload(format!("zstd decompress {}: {e}", entry.path)))?;
+        if data.len() as u64 != entry.size {
+            return Err(Error::Payload(format!(
+                "{} size mismatch: manifest {}, actual {}",
+                entry.path,
+                entry.size,
+                data.len()
+            )));
+        }
+        let actual = sha256_hex(&data);
+        if actual != entry.sha256 {
+            return Err(Error::Payload(format!(
+                "{} sha256 mismatch: manifest {}, actual {}",
+                entry.path, entry.sha256, actual
+            )));
+        }
+        Ok(data)
+    }
+
+    /// Extract the packed front end into `dest_dir` (created if needed),
+    /// verifying each file's sha256 via [`Package::read_file`]. Returns
+    /// the front-end executable path. The coordinator extracts into a
+    /// fresh `%TEMP%\DropKit\<random>\ui` directory per run.
+    pub fn extract_frontend(&mut self, dest_dir: &Path) -> Result<PathBuf> {
+        let frontend = self
+            .manifest
+            .frontend
+            .clone()
+            .ok_or_else(|| Error::Payload("package carries no front end to extract".into()))?;
+        std::fs::create_dir_all(dest_dir)?;
+        for entry in &frontend.files {
+            if !crate::config::is_safe_relative(&entry.path) {
+                return Err(Error::Payload(format!(
+                    "front-end path '{}' is not a safe relative path",
+                    entry.path
+                )));
+            }
+            let data = self.read_file(entry)?; // hash-verified
+            let target = dest_dir.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, &data)?;
+        }
+        Ok(dest_dir.join(frontend.exe.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::InstallerSpec;
+    use std::io::Write;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dropkit-test-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_and_read_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        std::fs::create_dir_all(dir.join("app/sub")).unwrap();
+        std::fs::write(dir.join("app/hello.txt"), b"hello world").unwrap();
+        std::fs::write(dir.join("app/sub/data.bin"), vec![7u8; 5000]).unwrap();
+        let spec = InstallerSpec::from_toml(
+            r#"
+[app]
+name = "Hello"
+version = "1.0.0"
+publisher = "wzyzy0v0"
+id = "hello-app"
+[[files]]
+source = "app"
+"#,
+        )
+        .unwrap();
+        let stub = b"FAKE-STUB-EXE-BYTES";
+        let package = build_package(&spec, &dir, stub, 3).unwrap();
+        let pkg_path = dir.join("setup.exe");
+        std::fs::File::create(&pkg_path)
+            .unwrap()
+            .write_all(&package)
+            .unwrap();
+
+        let mut opened = Package::open(&pkg_path).unwrap();
+        assert_eq!(opened.manifest.files.len(), 2);
+        assert_eq!(opened.manifest.payload_offset, stub.len() as u64);
+        let hello = opened
+            .manifest
+            .files
+            .iter()
+            .find(|f| f.path == "hello.txt")
+            .unwrap()
+            .clone();
+        assert_eq!(opened.read_file(&hello).unwrap(), b"hello world");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hello_spec(extra: &str) -> InstallerSpec {
+        InstallerSpec::from_toml(&format!(
+            r#"
+[app]
+name = "Hello"
+version = "1.0.0"
+id = "hello-app"
+[[files]]
+source = "a.txt"
+{extra}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn frontend_roundtrip_and_extract() {
+        let dir = temp_dir("frontend");
+        std::fs::write(dir.join("a.txt"), b"app").unwrap();
+        std::fs::create_dir_all(dir.join("ui/sub")).unwrap();
+        std::fs::write(dir.join("ui/DropKit.UI.exe"), b"fake-ui-exe").unwrap();
+        std::fs::write(dir.join("ui/sub/app.dll"), vec![3u8; 2000]).unwrap();
+        std::fs::write(dir.join("license.txt"), "MIT-ish license text").unwrap();
+        let spec = hello_spec("[ui]\nmode = \"auto\"\nlicense = \"license.txt\"\n");
+        let source = FrontendSource {
+            dir: dir.join("ui"),
+            exe: "DropKit.UI.exe".into(),
+            runtime_version: "2.7".into(),
+        };
+        let package = build_package_with_frontend(&spec, &dir, b"STUB", 3, Some(&source)).unwrap();
+        let pkg_path = dir.join("setup.exe");
+        std::fs::write(&pkg_path, &package).unwrap();
+
+        let mut opened = Package::open(&pkg_path).unwrap();
+        let frontend = opened.manifest.frontend.clone().unwrap();
+        assert_eq!(frontend.exe, "DropKit.UI.exe");
+        assert_eq!(frontend.files.len(), 2);
+        assert!(frontend.compressed_size() > 0);
+        assert_eq!(
+            opened.manifest.license_text.as_deref(),
+            Some("MIT-ish license text")
+        );
+        let exe = opened.extract_frontend(&dir.join("extracted")).unwrap();
+        assert_eq!(exe, dir.join("extracted").join("DropKit.UI.exe"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"fake-ui-exe");
+        assert_eq!(
+            std::fs::read(dir.join("extracted/sub/app.dll")).unwrap(),
+            vec![3u8; 2000]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontend_missing_exe_and_missing_license_fail_at_pack_time() {
+        let dir = temp_dir("frontend-bad");
+        std::fs::write(dir.join("a.txt"), b"app").unwrap();
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(dir.join("ui/other.exe"), b"x").unwrap();
+        let spec = hello_spec("");
+        let source = FrontendSource {
+            dir: dir.join("ui"),
+            exe: "DropKit.UI.exe".into(),
+            runtime_version: "2.7".into(),
+        };
+        assert!(build_package_with_frontend(&spec, &dir, b"STUB", 3, Some(&source)).is_err());
+        let spec = hello_spec("[ui]\nlicense = \"nope.txt\"\n");
+        assert!(build_package(&spec, &dir, b"STUB", 3).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_manifest_without_frontend_or_ui_still_parses() {
+        // Phase 1 manifest shape: no frontend, no license_text, and the
+        // embedded spec has no [ui] section.
+        let json = serde_json::json!({
+            "format_version": 1,
+            "spec": {
+                "app": {"name": "Hello", "version": "1.0.0", "publisher": "",
+                        "id": "hello-app", "install_dir": null, "main_exe": null},
+                "files": [{"source": "a.txt", "dest": null, "component": null}],
+                "components": [], "shortcuts": [], "associations": [],
+                "protocols": [], "autostart": null, "dependencies": [],
+                "strings": {}
+            },
+            "payload_offset": 4,
+            "files": []
+        });
+        let manifest: Manifest = serde_json::from_value(json).unwrap();
+        assert!(manifest.frontend.is_none());
+        assert!(manifest.license_text.is_none());
+        assert_eq!(manifest.spec.ui.mode, crate::config::UiMode::Auto);
+        // And a package built without a front end omits the keys entirely.
+        let dir = temp_dir("no-frontend");
+        std::fs::write(dir.join("a.txt"), b"app").unwrap();
+        let package = build_package(&hello_spec(""), &dir, b"STUB", 3).unwrap();
+        let text = String::from_utf8_lossy(&package);
+        assert!(
+            !text.contains("\"frontend\""),
+            "frontend key must be omitted"
+        );
+        assert!(!text.contains("\"license_text\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unpackaged_stub() {
+        let dir = temp_dir("badmagic");
+        let path = dir.join("stub.exe");
+        std::fs::write(&path, vec![0u8; 128]).unwrap();
+        match Package::open(&path) {
+            Err(Error::Payload(_)) => {}
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("should have rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_tampered_payload() {
+        let dir = temp_dir("tamper");
+        std::fs::write(dir.join("a.txt"), b"original content here").unwrap();
+        let spec = InstallerSpec::from_toml(
+            r#"
+[app]
+name = "Hello"
+version = "1.0.0"
+id = "hello-app"
+[[files]]
+source = "a.txt"
+"#,
+        )
+        .unwrap();
+        let mut package = build_package(&spec, &dir, b"STUB", 3).unwrap();
+        // Flip a byte inside the compressed blob.
+        package[10] ^= 0xFF;
+        let pkg_path = dir.join("setup.exe");
+        std::fs::write(&pkg_path, &package).unwrap();
+        let mut opened = Package::open(&pkg_path).unwrap();
+        let entry = opened.manifest.files[0].clone();
+        assert!(opened.read_file(&entry).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

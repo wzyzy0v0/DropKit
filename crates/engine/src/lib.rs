@@ -1,0 +1,43 @@
+//! DropKit engine: configuration schema, package format, and the
+//! journaled install/upgrade/uninstall core.
+//!
+//! Two ways in:
+//! - Config file: parse TOML into [`InstallerSpec`], pack with the CLI.
+//! - Code embedding: build an [`InstallerSpec`] in Rust and drive
+//!   [`install`] / [`uninstall`] directly from your own stub binary.
+
+pub mod args;
+pub mod cleanup;
+pub mod config;
+pub mod dependencies;
+pub mod error;
+pub mod hooks;
+pub mod install;
+pub mod journal;
+pub mod package;
+pub mod platform;
+pub mod protocol;
+pub mod signing;
+pub mod update;
+#[cfg(windows)]
+pub mod windows;
+
+pub use args::{parse_args, InstallerArgs, HELP};
+pub use cleanup::run_cleanup;
+pub use config::{
+    default_min_progress_ms, InstallerSpec, UiConfig, UiMode, UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
+};
+pub use dependencies::{DependencyChecker, DependencyStatus, UnknownDependencyChecker};
+pub use error::{Error, ExitCode, Result};
+pub use hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
+pub use install::{
+    install, install_with_hooks, install_with_progress, resolve_install_dir, uninstall,
+    uninstall_with_hooks, uninstall_with_progress, InstallOptions, Progress,
+};
+pub use journal::InstalledState;
+pub use package::{
+    build_package, build_package_with_frontend, collect_files, collect_frontend_files,
+    read_license_text, FrontendSource, Manifest, ManifestFrontend, Package,
+};
+pub use platform::{default_platform, Platform, UninstallInfo};
+pub use signing::{NoopSigner, Signer};
