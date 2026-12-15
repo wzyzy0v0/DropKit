@@ -101,11 +101,14 @@
       <_TrimInput Include="$(PublishDir)Microsoft.Web.WebView2.Core.Projection.dll" />
       <_TrimInput Include="$(PublishDir)WinRT.Runtime.dll" />
     </ItemGroup>
+    <ItemGroup>
+      <_TrimRefDir Include="@(ReferencePath->'%(RootDir)%(Directory)')" />
+    </ItemGroup>
     <ILLink AssemblyPaths="@(_TrimInput)"
             RootAssemblyNames="DropKit.UI"
             TrimMode="partial"
             OutputDirectory="$(PublishDir)trimmed\"
-            ReferenceAssemblyPaths="$(PublishDir);$(NetCoreTargetingPackRoot)"
+            ReferenceAssemblyPaths="$(PublishDir);@(_TrimRefDir)"
             SingleWarn="false" />
     <ItemGroup>
       <_TrimmedOutput Include="$(PublishDir)trimmed\*.dll" />
