@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    DropKit WinUI 3 前端（Phase 2）。
+    DropKit WinUI 3 前端。
     部署口径：unpackaged + framework-dependent，产物是一个目录，
     由 dropkit build 的 ui-dir 选项整目录打进安装包（见 ui/README.md
     与 docs/前端协议.md）。前端进程不提权，只经命名管道和协调进程通信。

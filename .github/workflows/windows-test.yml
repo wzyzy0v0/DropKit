@@ -472,7 +472,7 @@ jobs:
           }
           Write-Host "真实场景卸载零残留 OK: 文件夹与 HKLM 项全清"
 
-      # ---- Phase 2：WinUI 3 前端 + 原生回退双前端 ----
+      # ---- WinUI 3 前端 + 原生回退双前端 ----
       - name: 安装 .NET 10 SDK（构建 WinUI 前端）
         uses: actions/setup-dotnet@v4
         with:

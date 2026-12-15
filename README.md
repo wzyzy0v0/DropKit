@@ -26,6 +26,8 @@
 | ![卸载确认页](docs/screenshot-uninstall-confirm.png) | ![卸载进度页](docs/screenshot-uninstall-progress.png) |
 | **卸载完成** | **原生回退向导** |
 | ![卸载完成页](docs/screenshot-uninstall-done.png) | ![原生回退向导](docs/screenshot-fallback.png) |
+| **自定义向导页** | **回退自定义页** |
+| ![自定义页](docs/screenshot-winui-custom.png) | ![回退自定义页](docs/screenshot-fallback-custom.png) |
 
 没有 Windows App Runtime 时自动切换为原生回退界面，版式与 WinUI 版一致，安装和卸载都可完成：
 
@@ -46,7 +48,9 @@
 
 - 在 `installer.toml` 中声明应用信息、文件、组件、快捷方式、文件关联、URL 协议与自启动项，执行 `dropkit build` 生成单个 `Setup.exe`。
 - 每个文件单独 zstd 压缩并校验 SHA-256，安装包损坏时在安装前明确报错。
-- 安装器本体（stub）约 0.68 MiB，应用数据附加在文件尾部。
+- 安装器本体（stub）约 0.87 MiB，应用数据附加在文件尾部。带 WinUI
+  界面的示例安装包约 2.6 MiB：前端发布目录约 5.4 MiB（投影程序集
+  发布时裁剪），压缩后随包分发。
 - `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`）。
 - 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，填应用信息与选项，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
 
