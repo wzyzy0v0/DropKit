@@ -104,6 +104,8 @@
     <ItemGroup>
       <_TrimRefDir Include="@(ReferencePath->'%(RootDir)%(Directory)')" />
     </ItemGroup>
+    <Message Importance="high" Text="ILLink inputs: @(_TrimInput)" />
+    <Message Importance="high" Text="ILLink ref dirs: @(_TrimRefDir)" />
     <ILLink AssemblyPaths="@(_TrimInput)"
             RootAssemblyNames="DropKit.UI"
             TrimMode="partial"
