@@ -1068,8 +1068,8 @@ jobs:
           }
           function Build-Setup([string]$Version, [string]$Out, [string]$ExtraApp = "") {
             Write-Config $Version $ExtraApp
-            & target\release\dropkit.exe build --config (Join-Path $src "installer.toml") `
-              --stub target\release\dropkit-stub.exe --ui-dir ui\publish -o $Out
+            & target\release\dropkit.exe build (Join-Path $src "installer.toml") `
+              --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out $Out
             if ($LASTEXITCODE -ne 0) { throw "构建 Delta App $Version 失败" }
           }
           function State-Version([string]$Dir) {
@@ -1144,10 +1144,10 @@ jobs:
           Write-Config "5.0.0"
           $feedDir = Join-Path $root "feed5"
           New-Item -ItemType Directory -Force $feedDir | Out-Null
-          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+          & target\release\dropkit.exe feed (Join-Path $src "installer.toml") `
             --base-url files --notes-url "https://example.com/notes" `
             --copy-to (Join-Path $feedDir "files") `
-            -o (Join-Path $feedDir "feed.json")
+            --out (Join-Path $feedDir "feed.json")
           if ($LASTEXITCODE -ne 0) { throw "生成 feed 失败" }
           $feed5 = Join-Path $feedDir "feed.json"
           & .github\scripts\gui-test.ps1 -SetupExe $setup4 -InstallDir $oldDir `
@@ -1175,9 +1175,9 @@ jobs:
           Write-Config "6.0.0"
           $feedDir6 = Join-Path $root "feed6"
           New-Item -ItemType Directory -Force $feedDir6 | Out-Null
-          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+          & target\release\dropkit.exe feed (Join-Path $src "installer.toml") `
             --base-url files --copy-to (Join-Path $feedDir6 "files") `
-            -o (Join-Path $feedDir6 "feed.json")
+            --out (Join-Path $feedDir6 "feed.json")
           if ($LASTEXITCODE -ne 0) { throw "生成 feed6 失败" }
           $feed6 = Join-Path $feedDir6 "feed.json"
           $running = Start-Process (Join-Path $oldDir "app.exe") -PassThru `
@@ -1197,9 +1197,9 @@ jobs:
           Write-Config "7.0.0"
           $feedDir7 = Join-Path $root "feed7"
           New-Item -ItemType Directory -Force $feedDir7 | Out-Null
-          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+          & target\release\dropkit.exe feed (Join-Path $src "installer.toml") `
             --base-url files --copy-to (Join-Path $feedDir7 "files") `
-            -o (Join-Path $feedDir7 "feed.json")
+            --out (Join-Path $feedDir7 "feed.json")
           $feed7 = Join-Path $feedDir7 "feed.json"
           $feedObj = Get-Content $feed7 -Raw | ConvertFrom-Json
           foreach ($file in $feedObj.releases[0].files) {
