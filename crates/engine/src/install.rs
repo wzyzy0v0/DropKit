@@ -1610,6 +1610,9 @@ fn uninstall_inner(
             "uninstall_failed",
             serde_json::json!({"exit_code": 5}),
         );
+        for failure in &failures {
+            log(&format!("uninstall failure: {failure}"));
+        }
         Err(Error::Install(format!(
             "uninstall incomplete: {}",
             failures.join("; ")

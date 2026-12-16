@@ -602,7 +602,11 @@ pub fn check_update_options(
                 .map(|update| update.channel().to_string())
                 .unwrap_or_else(|| "stable".into())
         });
-    let native_arch = if options.native_arch.is_empty() {
+    // The installed payload architecture wins over the machine's:
+    // an x64 install on ARM64 keeps receiving x64 releases.
+    let native_arch = if !state.arch.is_empty() && state.arch != "any" {
+        state.arch.clone()
+    } else if options.native_arch.is_empty() {
         match std::env::consts::ARCH {
             "x86_64" => "x64".to_string(),
             "aarch64" => "arm64".to_string(),
