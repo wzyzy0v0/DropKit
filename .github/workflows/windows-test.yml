@@ -1856,6 +1856,7 @@ jobs:
           $env:DROPKIT_FORCE_FALLBACK = $null
           Expect (Run "$userDir\uninstall.exe" @("/uninstall","/silent")) 0 "passive 后卸载"
           Write-Host "v0.5 真机用例全部通过"
+          exit 0
 
 
       - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
