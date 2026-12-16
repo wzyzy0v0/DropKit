@@ -97,6 +97,10 @@ pub fn encode_png(image: &RgbaImage, pad_to: Option<usize>) -> Result<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        // Best compression: synthesized frames must fit the stub's
+        // resource-section address space (16 KiB on the real stub).
+        encoder.set_compression(png::Compression::Best);
+        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
         let mut writer = encoder
             .write_header()
             .map_err(|e| bad(format!("cannot encode PNG icon: {e}")))?;
@@ -709,6 +713,15 @@ mod tests {
         // Padded frames still decode.
         assert_eq!(decode_ico(&a).unwrap().len(), 9);
         assert_eq!(decode_ico(&b).unwrap().len(), 9);
+        // Synthesized icons must fit the stub resource section.
+        assert!(install.len() < 16384, "install ico {} bytes", install.len());
+        let hello = include_bytes!("../../../examples/hello-app/hello.ico");
+        let hello_install = synthesize_ico(hello, false, Some(IconBadge::Install)).unwrap();
+        assert!(
+            hello_install.len() < 16384,
+            "hello install ico {} bytes",
+            hello_install.len()
+        );
         // Custom icon re-framed without a badge keeps its colour.
         let custom = synthesize_ico(&png, true, None).unwrap();
         let frame = decode_ico(&custom).unwrap().pop().unwrap();
