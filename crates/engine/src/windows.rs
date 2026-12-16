@@ -563,7 +563,7 @@ impl Platform for WindowsPlatform {
         unsafe {
             let _ = RegCloseKey(handle);
         }
-        Ok(format!("{}\\\\{key}", info.scope.hive()))
+        Ok(format!("{}\\{key}", info.scope.hive()))
     }
 
     fn schedule_delete(&self, path: &Path) {
