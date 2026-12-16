@@ -182,8 +182,13 @@ function Wait-Enabled([string]$Id, [int]$TimeoutSec = 60) {
   # （WinUI）；等它真正可用再点，避免 Invoke 抛错。
   $deadline = (Get-Date).AddSeconds($TimeoutSec)
   while ((Get-Date) -lt $deadline) {
-    $el = Find-ByAutomationId $Id 5
-    if ($el.Current.IsEnabled) { return $el }
+    try {
+      $el = Find-ByAutomationId $Id 5
+      if ($el.Current.IsEnabled) { return $el }
+    } catch {
+      # 控件还没出现（大包进度页停留久）：继续等到总超时，
+      # Find 的 5 秒小超时不是最终失败。
+    }
     Start-Sleep -Milliseconds 500
   }
   throw "控件 AutomationId=$Id 在 $TimeoutSec 秒内未启用（模式 $Mode）"
@@ -206,8 +211,16 @@ function Get-ConsoleWindowIds {
 }
 
 function Assert-NoNewConsole($Before, [string]$When) {
-  $now = Get-ConsoleWindowIds
-  $new = @($now | Where-Object { $Before -notcontains $_ })
+  # 瞬时控制台窗口（清理助手等短命进程）给 5 秒宽限：只对
+  # 持续存在的控制台窗口报错，常驻黑框才是要拦的。
+  $deadline = (Get-Date).AddSeconds(5)
+  $new = @()
+  while ($true) {
+    $now = Get-ConsoleWindowIds
+    $new = @($now | Where-Object { $Before -notcontains $_ })
+    if ($new.Count -eq 0 -or (Get-Date) -ge $deadline) { break }
+    Start-Sleep -Milliseconds 500
+  }
   if ($new.Count -gt 0) {
     Save-Screenshot "console-window-$When"
     throw "GUI $When 出现了新的控制台窗口（句柄 $($new -join ',')），模式 $Mode"
