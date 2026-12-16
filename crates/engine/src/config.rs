@@ -12,7 +12,6 @@ use std::path::{Component, Path};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct InstallerSpec {
     /// Config schema version. Absent means 1 (Phase 1 configs/packages).
     /// A config newer than this engine understands is rejected outright
@@ -49,10 +48,13 @@ pub struct InstallerSpec {
     /// packaging CLI only; stripped from the package manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningConfig>,
-    /// `[extensions]` free-form namespace for future/third-party fields.
-    /// Unlike the rest of the schema (unknown fields are errors, to catch
-    /// typos), anything under `[extensions]` is accepted and carried
-    /// into the manifest verbatim.
+    /// `[extensions]` free-form namespace for future/third-party fields:
+    /// anything under it is accepted and carried into the manifest
+    /// verbatim. Elsewhere, unknown keys in a TOML config are errors
+    /// (typo protection, see `check_unknown_config_keys`), while
+    /// unknown fields in a package manifest are ignored so a 1.0 stub
+    /// can install packages built by newer 1.x tools (format freeze,
+    /// docs/兼容承诺.md).
     /// `[[environment]]` environment-variable integration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environment: Vec<EnvironmentEntry>,
@@ -215,7 +217,6 @@ fn default_schema_version() -> u32 {
 /// (see engine::update). The installed setup checks/applies updates
 /// with `/check-update` and `/update`; `/feed=` overrides the source.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct UpdateConfig {
     /// Master switch. `false` disables update checks entirely.
     #[serde(default = "default_true")]
@@ -241,7 +242,6 @@ pub struct UpdateConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct UpdateKey {
     pub public_key: String,
     /// Channels this key may sign; empty means every channel.
@@ -276,7 +276,6 @@ impl UpdateConfig {
 /// or through the environment (see docs/包格式.md). The section is
 /// stripped from the package manifest at build time.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct SigningConfig {
     /// Sign after packaging. Defaults to true when a certificate
     /// (thumbprint or file) is configured.
@@ -312,7 +311,6 @@ pub fn default_min_progress_ms() -> u32 {
 
 /// `[ui]` section: which front end a double-clicked setup shows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct UiConfig {
     #[serde(default)]
     pub mode: UiMode,
@@ -351,7 +349,6 @@ pub struct UiConfig {
 /// it selects that component, leaving every option linked to a
 /// component unselected deselects it (required components stay).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomPageDef {
     pub id: String,
     #[serde(default)]
@@ -385,7 +382,6 @@ pub enum CustomPageKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomPageOption {
     pub id: String,
     #[serde(default)]
@@ -437,7 +433,6 @@ pub enum UiMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct App {
     pub name: String,
     pub version: String,
@@ -495,7 +490,6 @@ pub struct App {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct FileEntry {
     /// Source path relative to the config file (file or directory).
     pub source: String,
@@ -508,7 +502,6 @@ pub struct FileEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct ComponentDef {
     pub id: String,
     #[serde(default)]
@@ -542,7 +535,6 @@ pub enum ShortcutLocation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Shortcut {
     pub name: LocalizedText,
     /// Target relative to the install dir.
@@ -557,7 +549,6 @@ pub struct Shortcut {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Association {
     /// Extension including the dot, e.g. ".txt".
     pub extension: String,
@@ -567,7 +558,6 @@ pub struct Association {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Protocol {
     pub scheme: String,
     #[serde(default)]
@@ -575,7 +565,6 @@ pub struct Protocol {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Autostart {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -592,7 +581,6 @@ pub struct Autostart {
 /// stops with exit code 7 and a message (`prompt`), or logs a
 /// warning and continues (`warn`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Dependency {
     pub id: String,
     pub name: LocalizedText,
@@ -735,7 +723,6 @@ impl Dependency {
 /// `append`/`prepend` treat the value as one `;`-separated segment
 /// (PATH-style); `set` replaces the whole value.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct EnvironmentEntry {
     pub name: String,
     /// Segment/value; `{install_dir}` expands at install time,
@@ -763,7 +750,6 @@ pub enum EnvAction {
 
 /// One `[[services]]` entry (machine scope only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct ServiceEntry {
     pub name: String,
     #[serde(default)]
@@ -832,7 +818,6 @@ impl ServiceStart {
 /// One `[[firewall_rules]]` entry (machine scope only). The
 /// registered rule name is `DropKit:<app-id>:<name>`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct FirewallRule {
     pub name: LocalizedText,
     #[serde(default = "default_direction")]
@@ -873,7 +858,6 @@ fn default_profile() -> String {
 /// execute a packaged file; `registry_set`/`registry_delete` are
 /// confined to `Software\...` under the install scope's hive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct HookEntry {
     pub id: String,
     pub phase: HookPhase,
@@ -969,7 +953,6 @@ pub enum HookValue {
 
 /// `[winget]` pack-time metadata for `dropkit winget`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct WingetConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_identifier: Option<String>,
@@ -1008,7 +991,6 @@ pub struct WingetConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct WingetDependency {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1026,8 +1008,343 @@ pub fn is_valid_source(source: &str) -> bool {
     !source.contains("://") && !source.trim().is_empty()
 }
 
+/// Known config keys per section, for TOML typo protection.
+/// Manifest JSON parsing deliberately does *not* use this table:
+/// unknown manifest fields are ignored (1.x forward compatibility).
+/// When adding a config field, add its key here too — forgetting is
+/// a loud error the first time a config uses the new field.
+const CONFIG_KEYS: &[(&str, &[&str])] = &[
+    (
+        "",
+        &[
+            "schema_version",
+            "app",
+            "files",
+            "components",
+            "shortcuts",
+            "associations",
+            "protocols",
+            "autostart",
+            "dependencies",
+            "ui",
+            "strings",
+            "update",
+            "signing",
+            "environment",
+            "services",
+            "firewall_rules",
+            "hooks",
+            "winget",
+            "extensions",
+        ],
+    ),
+    (
+        "app",
+        &[
+            "name",
+            "version",
+            "publisher",
+            "id",
+            "install_dir",
+            "main_exe",
+            "icon",
+            "installer_icon",
+            "uninstaller_icon",
+            "scope",
+            "default_scope",
+            "user_install_dir",
+            "arch",
+            "url",
+            "audit_required",
+            "audit_hash_chain",
+        ],
+    ),
+    ("files", &["source", "dest", "component"]),
+    (
+        "components",
+        &[
+            "id",
+            "title",
+            "description",
+            "required",
+            "default",
+            "depends_on",
+            "condition",
+        ],
+    ),
+    (
+        "shortcuts",
+        &[
+            "name",
+            "target",
+            "location",
+            "args",
+            "component",
+            "condition",
+        ],
+    ),
+    ("associations", &["extension", "prog_id", "description"]),
+    ("protocols", &["scheme", "description"]),
+    ("autostart", &["enabled", "name", "target", "args"]),
+    (
+        "dependencies",
+        &[
+            "id",
+            "name",
+            "kind",
+            "min_version",
+            "action",
+            "required",
+            "url",
+            "silent_args",
+            "sha256",
+            "framework",
+            "registry_key",
+            "registry_value_name",
+            "registry_value_contains",
+            "file_path",
+            "requires_admin",
+            "url_arm64",
+            "sha256_arm64",
+            "silent_args_arm64",
+        ],
+    ),
+    (
+        "ui",
+        &[
+            "mode",
+            "license",
+            "default_language",
+            "languages",
+            "locale_files",
+            "min_progress_ms",
+            "pages",
+        ],
+    ),
+    (
+        "ui.pages",
+        &[
+            "id",
+            "kind",
+            "title",
+            "body",
+            "required",
+            "placeholder",
+            "default",
+            "options",
+        ],
+    ),
+    (
+        "ui.pages.options",
+        &["id", "label", "description", "default", "component"],
+    ),
+    (
+        "update",
+        &[
+            "enabled",
+            "feed_url",
+            "channel",
+            "require_signature",
+            "public_key",
+            "keys",
+        ],
+    ),
+    ("update.keys", &["public_key", "channels"]),
+    (
+        "signing",
+        &[
+            "enabled",
+            "signtool",
+            "cert_thumbprint",
+            "cert_file",
+            "timestamp_url",
+        ],
+    ),
+    (
+        "environment",
+        &["name", "value", "action", "scope", "component", "condition"],
+    ),
+    (
+        "services",
+        &[
+            "name",
+            "display_name",
+            "description",
+            "binary",
+            "args",
+            "start",
+            "account",
+            "depends_on",
+            "failure_restart_ms",
+            "start_after_install",
+            "stop_timeout_ms",
+            "component",
+            "condition",
+        ],
+    ),
+    (
+        "firewall_rules",
+        &[
+            "name",
+            "direction",
+            "action",
+            "protocol",
+            "local_ports",
+            "program",
+            "profile",
+            "enabled",
+            "component",
+            "condition",
+        ],
+    ),
+    (
+        "hooks",
+        &[
+            "id",
+            "phase",
+            "action",
+            "program",
+            "args",
+            "timeout_ms",
+            "run_as",
+            "key",
+            "value_name",
+            "value_type",
+            "value",
+            "ignore_failure",
+            "component",
+            "condition",
+        ],
+    ),
+    (
+        "winget",
+        &[
+            "package_identifier",
+            "publisher_url",
+            "publisher_support_url",
+            "author",
+            "package_url",
+            "license",
+            "license_url",
+            "copyright",
+            "copyright_url",
+            "short_description",
+            "description",
+            "moniker",
+            "tags",
+            "locale",
+            "commands",
+            "require_explicit_upgrade",
+            "dependencies",
+        ],
+    ),
+    ("winget.dependencies", &["id", "minimum_version"]),
+];
+
+fn check_table_keys(path: &str, table: &toml::Table, errors: &mut Vec<String>) {
+    let Some((_, known)) = CONFIG_KEYS.iter().find(|(name, _)| *name == path) else {
+        return;
+    };
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            let shown = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            errors.push(format!(
+                "unknown config key '{shown}' (typo? free-form data belongs under [extensions])"
+            ));
+        }
+    }
+}
+
+/// Reject unknown keys in a TOML config (typo protection). Nested
+/// localized-text tables and the free-form `[strings]` /
+/// `[extensions]` sections are not key-checked.
+pub fn check_unknown_config_keys(text: &str) -> Vec<String> {
+    let Ok(value) = text.parse::<toml::Table>() else {
+        return Vec::new(); // syntax errors are reported by the parser
+    };
+    let mut errors = Vec::new();
+    check_table_keys("", &value, &mut errors);
+    for section in ["app", "autostart", "ui", "update", "signing", "winget"] {
+        if let Some(table) = value.get(section).and_then(|v| v.as_table()) {
+            check_table_keys(section, table, &mut errors);
+        }
+    }
+    for section in [
+        "files",
+        "components",
+        "shortcuts",
+        "associations",
+        "protocols",
+        "dependencies",
+        "environment",
+        "services",
+        "firewall_rules",
+        "hooks",
+    ] {
+        if let Some(items) = value.get(section).and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(table) = item.as_table() {
+                    check_table_keys(section, table, &mut errors);
+                }
+            }
+        }
+    }
+    if let Some(pages) = value
+        .get("ui")
+        .and_then(|v| v.as_table())
+        .and_then(|ui| ui.get("pages"))
+        .and_then(|v| v.as_array())
+    {
+        for page in pages {
+            if let Some(table) = page.as_table() {
+                check_table_keys("ui.pages", table, &mut errors);
+                if let Some(options) = table.get("options").and_then(|v| v.as_array()) {
+                    for option in options {
+                        if let Some(option) = option.as_table() {
+                            check_table_keys("ui.pages.options", option, &mut errors);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(keys) = value
+        .get("update")
+        .and_then(|v| v.as_table())
+        .and_then(|update| update.get("keys"))
+        .and_then(|v| v.as_array())
+    {
+        for key in keys {
+            if let Some(table) = key.as_table() {
+                check_table_keys("update.keys", table, &mut errors);
+            }
+        }
+    }
+    if let Some(deps) = value
+        .get("winget")
+        .and_then(|v| v.as_table())
+        .and_then(|winget| winget.get("dependencies"))
+        .and_then(|v| v.as_array())
+    {
+        for dep in deps {
+            if let Some(table) = dep.as_table() {
+                check_table_keys("winget.dependencies", table, &mut errors);
+            }
+        }
+    }
+    errors
+}
+
 impl InstallerSpec {
     pub fn from_toml(text: &str) -> Result<Self> {
+        let unknown = check_unknown_config_keys(text);
+        if !unknown.is_empty() {
+            return Err(Error::Config(unknown));
+        }
         let spec: InstallerSpec = toml::from_str(text)
             .map_err(|e| Error::Config(vec![format!("TOML parse error: {e}")]))?;
         spec.validate()?;

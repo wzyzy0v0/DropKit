@@ -95,6 +95,7 @@ cargo clippy --all-targets -- -D warnings
 
 - v0.2.0：块级差分增量更新、向导内更新提示、打包器保配置、图标角标与自定义图标、欢迎页高清图标、已有安装自动定位旧目录，均已落地。
 - v0.5.0：安装范围（user 免提权/both 并存）、ARM64、feed Ed25519 签名与通道/灰度/强制更新、winget 清单、企业静默参数、系统集成（PATH/服务/防火墙）、repair/verify、多语言机制、审计日志、受限 hook，均已落地。待拍板默认：both 默认 user、静默双份无 /scope 退出 2、退出码 8/9/10、审计哈希链默认关、hook run_as 默认 elevated、服务密码只经环境变量、内置语言只发 zh-CN/en-US、/passive 不可取消。签名路线未选，继续自签；feed 签名与 Authenticode 接口做齐。
+- v1.0.0：中断恢复（journal 原子写入 + 事务头 journal_schema 2，下一次安装/更新/修复/卸载自动回放恢复，`/recover` 显式入口，CI 以 DROPKIT_TEST_CRASH_AFTER_STEPS 杀进程验证）；格式冻结与兼容承诺（docs/兼容承诺.md，manifest 未知字段忽略、TOML 配置仍严格校验未知键，CI 以 v0.1.2/v0.5.0 正式资产做旧包回归）；测试矩阵双架构双前端补齐；Melo/HaloLite 最新版重打包真机装卸验证。签名路线仍未选，继续自签。
 - 注意：带图标时 `uninstall.exe` 由卸载 stub 变体加 payload 在安装时组装，不带 Authenticode 签名（无图标时复制 setup 本体、保留签名）；原生回退向导无 DPI awareness，高缩放下由 Windows 整体缩放。
 
 ## 已知的坑

@@ -18,7 +18,7 @@ use crate::hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCall
 use crate::integration::{
     apply_integration, remove_integration, run_config_hooks, stop_services, IntegrationContext,
 };
-use crate::journal::{InstalledState, Journal, Undo};
+use crate::journal::{InstalledState, Journal, JournalHeader, Undo};
 use crate::package::Package;
 use crate::platform::{Platform, UninstallInfo, UserRegistryCleanup};
 
@@ -370,6 +370,15 @@ impl<'a> Txn<'a> {
 
     pub(crate) fn step(&mut self) -> Result<()> {
         self.steps += 1;
+        // Test hook (CI interruption-recovery cases): die abruptly
+        // mid-transaction, exactly like a kill / crash / power loss,
+        // leaving the journal behind for the next run to recover.
+        // Never set in production.
+        if let Ok(n) = std::env::var("DROPKIT_TEST_CRASH_AFTER_STEPS") {
+            if n.parse::<usize>() == Ok(self.steps) {
+                std::process::exit(101);
+            }
+        }
         if self.fail_after_steps == Some(self.steps) {
             return Err(Error::Install(format!(
                 "injected failure after {} steps (test hook)",
@@ -458,95 +467,277 @@ impl<'a> Txn<'a> {
     }
 
     pub(crate) fn rollback(self) {
-        for undo in self.journal.entries.iter().rev() {
-            match undo {
-                Undo::RemovePath { path } => {
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir(path);
-                    } else {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-                Undo::RestoreBackup { backup, target } => {
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::copy(backup, target);
-                }
-                Undo::DeleteRegistryKey { key, hive } => {
-                    let scope = if hive == "HKCU" {
-                        InstallScope::User
-                    } else {
-                        InstallScope::Machine
-                    };
-                    let _ = self.platform.delete_registry_key_scoped(scope, key);
-                }
-                Undo::DeleteRegistryValue { key, name, hive } => {
-                    let scope = if hive == "HKCU" {
-                        InstallScope::User
-                    } else {
-                        InstallScope::Machine
-                    };
-                    let _ = self.platform.delete_registry_value_scoped(scope, key, name);
-                }
-                Undo::RestoreRegistryValue {
-                    hive,
-                    key,
-                    name,
-                    previous,
-                    expand,
-                } => {
-                    let scope = if hive == "HKCU" {
-                        InstallScope::User
-                    } else {
-                        InstallScope::Machine
-                    };
-                    match previous {
-                        Some(value) => {
-                            let _ = self
-                                .platform
-                                .set_registry_typed_scoped(scope, key, name, value, *expand);
-                        }
-                        None => {
-                            let _ = self.platform.delete_registry_value_scoped(scope, key, name);
-                        }
-                    }
-                }
-                Undo::RestoreEnvironment {
-                    scope,
-                    name,
-                    previous,
-                    expand,
-                } => {
-                    let value = previous.as_ref().map(|v| crate::platform::EnvValue {
-                        value: v.clone(),
-                        expand: *expand,
-                    });
-                    let _ = self.platform.env_set(*scope, name, value.as_ref());
-                }
-                Undo::DeleteService { name } => {
-                    let _ = self.platform.service_delete(name, 30_000);
-                }
-                Undo::RestoreService { snapshot } => {
-                    let _ = self.platform.service_update(snapshot, None);
-                    if snapshot.running {
-                        let _ = self.platform.service_start(&snapshot.name);
-                    }
-                }
-                Undo::DeleteFirewallRule { registered_name } => {
-                    let _ = self.platform.firewall_delete(registered_name);
-                }
-                Undo::RestoreFirewallRule { snapshot } => {
-                    let _ = self.platform.firewall_create(snapshot);
-                }
-            }
-        }
+        replay_undo(&self.journal.entries, self.platform);
         // Journal + backups live inside the install dir; clean them up so a
         // rolled-back fresh install leaves nothing behind. On upgrade the
         // restored state.json must survive, so only remove journal files.
         let journal = self.journal;
         journal.commit();
     }
+}
+
+/// Replay journal undo steps in reverse. Shared by in-process
+/// rollback and by interruption recovery in a later process; every
+/// step is idempotent, so a recovery that is itself interrupted can
+/// simply be replayed again by the next run.
+pub(crate) fn replay_undo(entries: &[Undo], platform: &dyn Platform) {
+    for undo in entries.iter().rev() {
+        match undo {
+            Undo::RemovePath { path } => {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Undo::RestoreBackup { backup, target } => {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(backup, target);
+            }
+            Undo::DeleteRegistryKey { key, hive } => {
+                let scope = if hive == "HKCU" {
+                    InstallScope::User
+                } else {
+                    InstallScope::Machine
+                };
+                let _ = platform.delete_registry_key_scoped(scope, key);
+            }
+            Undo::DeleteRegistryValue { key, name, hive } => {
+                let scope = if hive == "HKCU" {
+                    InstallScope::User
+                } else {
+                    InstallScope::Machine
+                };
+                let _ = platform.delete_registry_value_scoped(scope, key, name);
+            }
+            Undo::RestoreRegistryValue {
+                hive,
+                key,
+                name,
+                previous,
+                expand,
+            } => {
+                let scope = if hive == "HKCU" {
+                    InstallScope::User
+                } else {
+                    InstallScope::Machine
+                };
+                match previous {
+                    Some(value) => {
+                        let _ =
+                            platform.set_registry_typed_scoped(scope, key, name, value, *expand);
+                    }
+                    None => {
+                        let _ = platform.delete_registry_value_scoped(scope, key, name);
+                    }
+                }
+            }
+            Undo::RestoreEnvironment {
+                scope,
+                name,
+                previous,
+                expand,
+            } => {
+                let value = previous.as_ref().map(|v| crate::platform::EnvValue {
+                    value: v.clone(),
+                    expand: *expand,
+                });
+                let _ = platform.env_set(*scope, name, value.as_ref());
+            }
+            Undo::DeleteService { name } => {
+                let _ = platform.service_delete(name, 30_000);
+            }
+            Undo::RestoreService { snapshot } => {
+                let _ = platform.service_update(snapshot, None);
+                if snapshot.running {
+                    let _ = platform.service_start(&snapshot.name);
+                }
+            }
+            Undo::DeleteFirewallRule { registered_name } => {
+                let _ = platform.firewall_delete(registered_name);
+            }
+            Undo::RestoreFirewallRule { snapshot } => {
+                let _ = platform.firewall_create(snapshot);
+            }
+        }
+    }
+}
+
+/// Outcome of replaying an interrupted transaction's journal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryReport {
+    /// Operation that was interrupted (`install`/`repair`/`update`,
+    /// empty for pre-1.0 journals).
+    pub operation: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub entries_replayed: usize,
+    /// Version restored on disk; `None` when a fresh install was
+    /// rolled back to nothing.
+    pub restored_version: Option<String>,
+    /// True when the rolled-back fresh install's directory is gone.
+    pub removed_install: bool,
+}
+
+/// Header of a pending (interrupted) transaction in `install_dir`,
+/// when one exists. An unreadable journal still counts as pending
+/// (default header) so callers elevate / error instead of ignoring it.
+pub fn pending_journal_header(install_dir: &Path) -> Option<JournalHeader> {
+    match Journal::load_pending(install_dir) {
+        Ok(Some(journal)) => Some(journal.header),
+        Ok(None) => None,
+        Err(_) => Some(JournalHeader::default()),
+    }
+}
+
+/// Recover an interrupted install / repair / update in
+/// `install_dir`: replay the leftover journal in reverse so the
+/// machine returns to the pre-transaction state (previous version
+/// fully restored, or a fresh install removed entirely), then clear
+/// the journal. Returns `Ok(None)` when nothing was pending.
+///
+/// Every operation that mutates an install (install, update,
+/// uninstall, repair) runs this first, so a kill / crash / power
+/// loss mid-transaction is healed by the next run; `/recover` calls
+/// it explicitly. Recovery itself is idempotent: if it is
+/// interrupted too, the journal is still there and the next run
+/// replays it again.
+pub fn recover_pending(
+    install_dir: &Path,
+    platform: &dyn Platform,
+    log: &mut LogCallback,
+) -> Result<Option<RecoveryReport>> {
+    let Some(journal) = Journal::load_pending(install_dir)? else {
+        return Ok(None);
+    };
+    let state = InstalledState::load(install_dir);
+    let app_id = if !journal.header.app_id.is_empty() {
+        journal.header.app_id.clone()
+    } else {
+        state
+            .as_ref()
+            .map(|s| s.app_id.clone())
+            .unwrap_or_else(|| "dropkit".to_string())
+    };
+    let scope = journal
+        .header
+        .scope
+        .or_else(|| state.as_ref().map(|s| s.scope))
+        .unwrap_or_default();
+    let _lock = platform
+        .acquire_operation_lock(&app_id, scope)
+        .ok_or_else(|| {
+            Error::Install(format!(
+                "another operation is running for {app_id} ({}); cannot recover yet",
+                scope.as_str()
+            ))
+        })?;
+    // Re-read under the lock: the holder we waited for may have
+    // finished (and cleared) the transaction meanwhile.
+    let Some(journal) = Journal::load_pending(install_dir)? else {
+        return Ok(None);
+    };
+    let header = journal.header.clone();
+    let entries = journal.entries.len();
+    log(&format!(
+        "recovering interrupted {} ({} -> {}): replaying {entries} journal step(s) in {}",
+        if header.operation.is_empty() {
+            "operation"
+        } else {
+            &header.operation
+        },
+        if header.from_version.is_empty() {
+            "not installed"
+        } else {
+            &header.from_version
+        },
+        header.to_version,
+        install_dir.display()
+    ));
+    replay_undo(&journal.entries, platform);
+    let state_dir = InstalledState::state_dir(install_dir);
+    let _ = std::fs::remove_dir_all(state_dir.join("update-staging"));
+    journal.commit();
+    let restored = InstalledState::load(install_dir);
+    let mut removed_install = false;
+    match &restored {
+        Some(state) => {
+            // Journal replay may have deleted the uninstall
+            // registration (it is journaled as a key deletion);
+            // restore it at the rolled-back version.
+            let uninstaller = install_dir.join("uninstall.exe");
+            let info = UninstallInfo {
+                app_id: state.app_id.clone(),
+                display_name: state.name.clone(),
+                display_version: state.version.clone(),
+                publisher: state.publisher.clone(),
+                install_location: install_dir.to_path_buf(),
+                uninstall_command: format!("\"{}\" /uninstall", uninstaller.display()),
+                quiet_uninstall_command: format!(
+                    "\"{}\" /uninstall /silent",
+                    uninstaller.display()
+                ),
+                estimated_size_kb: 0,
+                display_icon: None,
+                scope: state.scope,
+                url: String::new(),
+            };
+            if let Err(e) = platform.register_uninstall(&info) {
+                log(&format!(
+                    "warning: recovery could not restore the uninstall registration: {e}"
+                ));
+            }
+        }
+        None => {
+            // Fresh install rolled back to nothing: drop the state
+            // directory, and the install directory itself when the
+            // transaction created it and it is empty again (user
+            // files placed there meanwhile keep it alive).
+            let _ = std::fs::remove_dir_all(&state_dir);
+            if header.install_dir_created || header.journal_schema == 0 {
+                let _ = std::fs::remove_dir(install_dir);
+            }
+            removed_install = !install_dir.exists();
+        }
+    }
+    let report = RecoveryReport {
+        operation: header.operation.clone(),
+        from_version: header.from_version.clone(),
+        to_version: header.to_version.clone(),
+        entries_replayed: entries,
+        restored_version: restored.as_ref().map(|s| s.version.clone()),
+        removed_install,
+    };
+    let audit_ctx = AuditContext::new(
+        &app_id,
+        restored
+            .as_ref()
+            .map(|s| s.version.as_str())
+            .unwrap_or(&header.from_version),
+        "recover",
+        scope,
+    );
+    let _ = append_audit(
+        &platform.audit_dir(scope),
+        &audit_ctx,
+        "recovery_completed",
+        serde_json::json!({
+            "install_dir": install_dir.to_string_lossy(),
+            "interrupted_operation": header.operation,
+            "from_version": header.from_version,
+            "to_version": header.to_version,
+            "entries_replayed": entries,
+            "restored_version": report.restored_version,
+            "removed_install": removed_install,
+        }),
+    );
+    log(&match &report.restored_version {
+        Some(version) => format!("recovery complete: restored version {version}"),
+        None => "recovery complete: interrupted fresh install removed".to_string(),
+    });
+    Ok(Some(report))
 }
 
 pub fn install(
@@ -594,6 +785,30 @@ pub fn install_with_hooks(
     dependency_checker: &dyn DependencyChecker,
 ) -> Result<InstalledState> {
     let spec = package.manifest.spec.clone();
+    // Interruption recovery first: a leftover journal in any
+    // candidate directory (explicit target, registered locations,
+    // scope defaults) is replayed before existing-install detection
+    // reads state that may belong to an uncommitted transaction.
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = &options.dir_override {
+            candidates.push(dir.clone());
+        }
+        for scope in [InstallScope::Machine, InstallScope::User] {
+            if let Some(dir) = platform.registered_install_location_scoped(&spec.app.id, scope) {
+                if !candidates.contains(&dir) {
+                    candidates.push(dir);
+                }
+            }
+            let default_dir = default_install_dir_for_scope(&spec, platform, scope);
+            if !candidates.contains(&default_dir) {
+                candidates.push(default_dir);
+            }
+        }
+        for dir in candidates {
+            recover_pending(&dir, platform, log)?;
+        }
+    }
     let existing_installs = detect_existing_installs(&spec, platform);
     let scope = resolve_scope(
         &spec,
@@ -765,7 +980,21 @@ pub fn install_with_hooks(
     // fresh install and we roll back, remove it (and the install dir if we
     // created it and it ends up empty).
     let install_dir_existed = install_dir.exists();
-    let journal = Journal::create(&state_dir)?;
+    let journal = Journal::create_with_header(
+        &state_dir,
+        JournalHeader {
+            operation: if options.repair { "repair" } else { "install" }.to_string(),
+            app_id: spec.app.id.clone(),
+            scope: Some(scope),
+            from_version: existing
+                .as_ref()
+                .map(|s| s.version.clone())
+                .unwrap_or_default(),
+            to_version: spec.app.version.clone(),
+            install_dir_created: !install_dir_existed,
+            ..Default::default()
+        },
+    )?;
     let mut txn = Txn {
         journal,
         platform,
@@ -1315,6 +1544,14 @@ fn uninstall_inner(
     options: &UninstallOptions,
 ) -> Result<()> {
     let keep_user_data = options.keep_user_data;
+    // An interrupted install/update is rolled back first; if that
+    // removed a fresh install entirely, there is nothing to uninstall.
+    if let Some(report) = recover_pending(install_dir, platform, log)? {
+        if report.restored_version.is_none() {
+            log("interrupted install was rolled back; nothing left to uninstall");
+            return Ok(());
+        }
+    }
     let state = InstalledState::load(install_dir).ok_or_else(|| {
         Error::InvalidArgs(format!(
             "no DropKit install found at {} (missing .dropkit/state.json)",

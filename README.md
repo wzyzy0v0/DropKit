@@ -37,9 +37,9 @@
 
 ## 下载安装
 
-[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.5.0 正式资产，x64 与 ARM64 双架构：
+[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v1.0.0 正式资产，x64 与 ARM64 双架构：
 
-- `DropKit-Builder-v0.5.0-win-x64.zip` / `DropKit-Builder-v0.5.0-win-arm64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
+- `DropKit-Builder-v1.0.0-win-x64.zip` / `DropKit-Builder-v1.0.0-win-arm64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
 - `dropkit-win-x64.exe` / `dropkit-win-arm64.exe`：打包命令行工具，配合对应架构的安装器本体 `dropkit-stub-win-x64.exe` / `dropkit-stub-win-arm64.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
 - `HelloSetup-win-x64.exe` / `HelloSetup-win-arm64.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
 - `SHA256SUMS`：以上资产的 SHA-256 校验值。
@@ -77,7 +77,7 @@
 ### 安装与卸载
 
 - 安装范围可配：系统范围装到 `C:\Program Files\<应用名>`（HKLM、公共桌面/开始菜单、管理员提权），用户范围装到 `%LocalAppData%\Programs\<应用名>`（HKCU、用户桌面/开始菜单、免提权），也可两者可选并存。登记到 Windows「已安装的应用」列表对应范围，版本号取自配置；设置里「修改」进入修复向导。支持 x64 与 ARM64。
-- 安装过程记录事务日志，失败时自动回滚，不留半成品。
+- 安装过程记录事务日志，失败时自动回滚，不留半成品。安装、更新或修复中途进程被杀、崩溃或断电，下一次运行（或显式 `/recover`）会先回放事务日志恢复到事务前状态：升级中断恢复旧版本，新装中断完整移除，恢复可重复执行。
 - 支持覆盖升级；降级默认拒绝，加 `/allow-downgrade` 后放行。检测到已有安装时自动定位旧安装位置：目录页默认填旧目录并显示已安装版本，静默升级无 `/dir` 也沿用旧目录。
 - 卸载删除程序文件、快捷方式、注册表项与安装文件夹，开着文件夹卸载也能清理干净；勾选保留时仅删除程序文件，用户文件保留。
 - 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。企业参数齐全：`/passive` 只显进度、`/quiet`、`/scope=`、`/result-json=` 结构化结果、`/answers=` 答案文件、`/keep-user-data`、`/lang=`、`/norestart` / `/forcerestart`（需重启返回 3010），默认日志落 `%TEMP%\DropKit\`。Intune 部署与检测规则见 [docs/企业部署.md](docs/企业部署.md)。
@@ -86,6 +86,10 @@
 - 依赖项安装前真检测：Windows App Runtime、.NET、WebView2、VC++ 运行库与自定义注册表/文件规则；缺失时可下载补装（验 SHA-256 后静默运行）、停下报错或警告继续，配置 `[[dependencies]]`。
 - 增量更新：`dropkit feed` 生成更新清单并与文件一起发布，已安装应用 `/check-update` 查新版、`/update` 更新。大文件按 256 KiB 块级差分只下载改动块（逐块与整文件验 SHA-256，失败回滚）；旧版 feed 无块信息时自动整文件下载。图形向导内可检查更新：发现新版提示、查看更新说明、一键更新带进度，主程序运行中先提示关闭；静默参数行为不变。feed 可用 Ed25519 签名（`dropkit keygen` 生成钥匙，公钥进配置，验签不过不下载），支持更新通道（`/channel=`）、按架构分发、百分比灰度与强制更新。`dropkit winget` 生成 winget 三份清单供提交 winget-pkgs。
 - 代码签名：打包后调用外部 signtool 给整个安装包做 Authenticode 签名（证书自备，配置 `[signing]` 或打包参数/环境变量），签名包安装卸载与未签名一致。本仓库 Release 资产为自签证书签名，非受信任证书。
+
+### 兼容承诺
+
+v1.0 起包格式、配置 schema、更新 feed、状态文件与前端协议冻结：1.x 内旧包可装、新包可被 1.0 安装器装、旧配置与旧状态文件照常工作，退出码与参数不变义。细则见 [docs/兼容承诺.md](docs/兼容承诺.md)，CI 以旧版正式资产与中断恢复用例持续验证。
 
 ### 还没做的（规划中）
 
@@ -137,6 +141,7 @@ dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-cont
 | `/uninstall` | 卸载；加 `/silent` 为静默卸载，不加进卸载向导 |
 | `/keep-user-data` | 静默卸载保留安装目录中的用户文件 |
 | `/repair` / `/verify` | 修复已装应用 / 只读校验漂移 |
+| `/recover` | 回滚中断的安装/更新事务（下一次安装、更新、修复、卸载也会自动先恢复） |
 | `/allow-downgrade` | 允许降级安装，默认拒绝 |
 | `/check-update` | 查更新 feed 并报告，不改动、不提权 |
 | `/update` | 下载并应用最新增量更新 |

@@ -12,7 +12,9 @@ param(
   # variant: 勾选 + 必填文本 + 单选三页；none: 无自定义页。
   [ValidateSet("example", "variant", "none")][string]$CustomFlow = "example",
   [string[]]$ExtraArgs = @(),
-  [string]$RunningProcessName = ""
+  [string]$RunningProcessName = "",
+  # 安装后应存在、卸载后应消失的标志文件（相对安装目录）。
+  [string]$VerifyFile = "hello.txt"
 )
 
 $ErrorActionPreference = "Stop"
@@ -387,7 +389,7 @@ try {
     Assert-NoNewConsole $consoleBefore "uninstall-progress"
     Start-Sleep -Milliseconds 1000
     Save-Screenshot "uninstall-progress-2"
-    Wait-Enabled "FinishButton" 60 | Out-Null
+    Wait-Enabled "FinishButton" 240 | Out-Null
     Click-Id "FinishButton" "uninstall-done" 60         # 完成
   } elseif ($Mode -eq "uninstall-fallback") {
     Start-Sleep -Milliseconds 1500
@@ -402,7 +404,7 @@ try {
     Assert-NoNewConsole $consoleBefore "uninstall-progress"
     Start-Sleep -Milliseconds 1000
     Save-Screenshot "uninstall-progress-2"
-    Wait-Enabled "1002" 60 | Out-Null
+    Wait-Enabled "1002" 240 | Out-Null
     Click-Id "1002" "uninstall-done" 60                 # 完成
   } elseif ($Mode -eq "update-winui") {
     Start-Sleep -Milliseconds 1500
@@ -446,7 +448,7 @@ try {
     }
     Start-Sleep -Milliseconds 1500
     Save-Screenshot "update-progress"
-    Wait-Enabled "1002" 60 | Out-Null
+    Wait-Enabled "1002" 240 | Out-Null
     Click-Id "1002" "update-done" 60
   } elseif ($Mode -eq "existing-winui") {
     # 无许可/自定义页的包：欢迎 -> 组件 -> 目录，目录应自动定位旧位置
@@ -464,7 +466,7 @@ try {
     Invoke-Element (Find-ByAutomationId "InstallButton")
     Start-Sleep -Milliseconds 1500
     Save-Screenshot "existing-progress"
-    Wait-Enabled "FinishButton" 60 | Out-Null
+    Wait-Enabled "FinishButton" 240 | Out-Null
     Click-Id "FinishButton" "existing-done" 60
   } elseif ($Mode -eq "existing-fallback") {
     Start-Sleep -Milliseconds 1000
@@ -480,7 +482,7 @@ try {
     Invoke-Element (Find-ByAutomationId "1002")
     Start-Sleep -Milliseconds 1500
     Save-Screenshot "existing-progress"
-    Wait-Enabled "1002" 60 | Out-Null
+    Wait-Enabled "1002" 240 | Out-Null
     Click-Id "1002" "existing-done" 60
   } elseif ($Mode -eq "winui") {
     Start-Sleep -Milliseconds 1000
@@ -500,7 +502,7 @@ try {
     Save-Screenshot "progress"
     Start-Sleep -Milliseconds 1000
     Save-Screenshot "progress-2"
-    Wait-Enabled "FinishButton" 60 | Out-Null
+    Wait-Enabled "FinishButton" 240 | Out-Null
     Click-Id "FinishButton" "done" 60           # 完成
   } else {
     # 原生回退向导控件 ID：Next/Install/Finish=1002，目录框=1005
@@ -519,7 +521,7 @@ try {
     Save-Screenshot "progress"
     Start-Sleep -Milliseconds 1000
     Save-Screenshot "progress-2"
-    Wait-Enabled "1002" 60 | Out-Null
+    Wait-Enabled "1002" 240 | Out-Null
     Click-Id "1002" "done" 60                   # 完成
   }
 } catch {
@@ -534,7 +536,7 @@ if (-not $proc.WaitForExit(60000)) {
 Write-Host "安装包退出码: $($proc.ExitCode)"
 if ($proc.ExitCode -ne 0) { throw "GUI 安装退出码应为 0，实际 $($proc.ExitCode)" }
 
-$hello = Join-Path $InstallDir "hello.txt"
+$hello = Join-Path $InstallDir $VerifyFile
 if ($Mode -like "uninstall-*") {
   if (Test-Path $hello) { throw "GUI 卸载后文件残留: $hello" }
   Write-Host "GUI 卸载验证 OK: $hello 已删除"

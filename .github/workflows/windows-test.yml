@@ -1859,6 +1859,314 @@ jobs:
           exit 0
 
 
+      - name: v1.0 中断恢复（杀进程）与旧包兼容
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run([string]$Exe, [string[]]$SetupArgs) {
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs
+            return $p.ExitCode
+          }
+          function Expect([int]$Got, [int]$Want, [string]$What) {
+            if ($Got -ne $Want) { throw "$What 退出码应为 $Want，实际 $Got" }
+            Write-Host "$What OK（$Got）"
+          }
+          function Wait-Gone([string]$Path, [string]$What) {
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path $Path) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $Path) { throw "$What 残留: $Path" }
+          }
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-v10"
+          New-Item -ItemType Directory -Force "$root\src" | Out-Null
+          Set-Content "$root\src\a.txt" "v1" -NoNewline
+          $config = Join-Path $root "installer.toml"
+          @"
+          [app]
+          name = "Crash App"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "com.example.crash-app"
+          main_exe = "a.txt"
+          scope = "both"
+          default_scope = "machine"
+          [[components]]
+          id = "core"
+          title = "核心"
+          required = true
+          [[files]]
+          source = "src/a.txt"
+          dest = "a.txt"
+          component = "core"
+          [[shortcuts]]
+          name = "Crash App"
+          target = "a.txt"
+          location = "desktop"
+          [update]
+          feed_url = "https://example.com/feed.json"
+          "@ | Set-Content $config
+          $setup1 = Join-Path $root "CrashSetup-1.0.0.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup1
+          if ($LASTEXITCODE -ne 0) { throw "crash 测试包打包失败" }
+          Set-Content "$root\src\a.txt" "v2" -NoNewline
+          (Get-Content $config -Raw).Replace('version = "1.0.0"', 'version = "2.0.0"') | Set-Content $config
+          $setup2 = Join-Path $root "CrashSetup-2.0.0.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup2
+          if ($LASTEXITCODE -ne 0) { throw "crash 测试包 v2 打包失败" }
+          $dir = Join-Path $root "install"
+          $regKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.crash-app"
+          $shortcut = Join-Path $env:PUBLIC "Desktop\Crash App.lnk"
+
+          # 1) 新装中途被杀 -> journal 留下 -> /recover 完整移除
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "3"
+          Expect (Run $setup1 @("/silent", "/scope=machine", "`"/dir=$dir`"")) 101 "新装中途被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          if (-not (Test-Path "$dir\.dropkit\journal.json")) { throw "被杀后 journal 应留下" }
+          Expect (Run $setup1 @("/recover", "/silent", "`"/dir=$dir`"")) 0 "/recover 新装回滚"
+          Wait-Gone $dir "recover 后安装目录"
+          if (Test-Path $regKey) { throw "recover 后卸载登记残留" }
+          if (Test-Path $shortcut) { throw "recover 后快捷方式残留" }
+          Write-Host "新装中断恢复 OK：目录/登记/快捷方式全清"
+
+          # 2) 升级中途被杀 -> 下一次安装自动恢复后装完新版
+          Expect (Run $setup1 @("/silent", "/scope=machine", "`"/dir=$dir`"")) 0 "v1 静默安装"
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "2"
+          Expect (Run $setup2 @("/silent", "/scope=machine", "`"/dir=$dir`"")) 101 "升级中途被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          if (-not (Test-Path "$dir\.dropkit\journal.json")) { throw "升级被杀后 journal 应留下" }
+          Expect (Run $setup2 @("/verify", "`"/dir=$dir`"")) 8 "verify 报告待恢复 journal"
+          Expect (Run $setup2 @("/silent", "/scope=machine", "`"/dir=$dir`"")) 0 "自动恢复后升级"
+          if ((Get-Content "$dir\a.txt" -Raw) -ne "v2") { throw "自动恢复升级后 a.txt 应为 v2" }
+          $state = Get-Content "$dir\.dropkit\state.json" -Raw | ConvertFrom-Json
+          if ($state.version -ne "2.0.0") { throw "自动恢复升级后 state 应为 2.0.0" }
+
+          # 3) 降级中途被杀 -> /recover 恢复 2.0.0 原样（含登记）
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "2"
+          Expect (Run $setup1 @("/silent", "/allow-downgrade", "/scope=machine", "`"/dir=$dir`"")) 101 "降级中途被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          Expect (Run $setup2 @("/recover", "/silent", "`"/dir=$dir`"")) 0 "/recover 升级回滚"
+          if ((Get-Content "$dir\a.txt" -Raw) -ne "v2") { throw "recover 后 a.txt 应恢复 v2" }
+          $state = Get-Content "$dir\.dropkit\state.json" -Raw | ConvertFrom-Json
+          if ($state.version -ne "2.0.0") { throw "recover 后 state 应恢复 2.0.0" }
+          $reg = Get-ItemProperty $regKey
+          if ($reg.DisplayVersion -ne "2.0.0") { throw "recover 后登记 DisplayVersion 应恢复 2.0.0" }
+          Expect (Run "$dir\uninstall.exe" @("/silent")) 0 "恢复后卸载"
+          Wait-Gone $dir "卸载后安装目录"
+          if (Test-Path $regKey) { throw "卸载后登记残留" }
+          if (Test-Path $shortcut) { throw "卸载后快捷方式残留" }
+          Write-Host "升级中断恢复 OK：旧版文件/state/登记完整恢复"
+
+          # 4) 更新中途被杀 -> /recover 恢复旧版 -> 再更新成功
+          Expect (Run $setup1 @("/silent", "/scope=machine", "`"/dir=$dir`"")) 0 "更新用例 v1 安装"
+          $feedDir = Join-Path $root "feed"
+          .\target\release\dropkit.exe feed $config --out (Join-Path $feedDir "feed.json") --base-url files --copy-to (Join-Path $feedDir "files")
+          if ($LASTEXITCODE -ne 0) { throw "dropkit feed 失败" }
+          $feed = Join-Path $feedDir "feed.json"
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "1"
+          Expect (Run $setup1 @("/update", "/silent", "`"/dir=$dir`"", "`"/feed=$feed`"")) 101 "更新中途被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          if (-not (Test-Path "$dir\.dropkit\journal.json")) { throw "更新被杀后 journal 应留下" }
+          Expect (Run $setup1 @("/recover", "/silent", "`"/dir=$dir`"")) 0 "/recover 更新回滚"
+          if ((Get-Content "$dir\a.txt" -Raw) -ne "v1") { throw "更新 recover 后 a.txt 应恢复 v1" }
+          $state = Get-Content "$dir\.dropkit\state.json" -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.0.0") { throw "更新 recover 后 state 应恢复 1.0.0" }
+          Expect (Run $setup1 @("/update", "/silent", "`"/dir=$dir`"", "`"/feed=$feed`"")) 0 "恢复后再更新"
+          if ((Get-Content "$dir\a.txt" -Raw) -ne "v2") { throw "再更新后 a.txt 应为 v2" }
+          Expect (Run "$dir\uninstall.exe" @("/silent")) 0 "更新用例卸载"
+          Wait-Gone $dir "更新用例卸载目录"
+          Write-Host "更新中断恢复 OK"
+
+          # 5) 用户范围新装被杀 -> 卸载自动恢复清零
+          $userDir = Join-Path $root "user-install"
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "3"
+          Expect (Run $setup1 @("/silent", "/scope=user", "`"/dir=$userDir`"")) 101 "用户范围新装被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          Expect (Run $setup1 @("/uninstall", "/silent", "`"/dir=$userDir`"")) 0 "卸载自动恢复"
+          Wait-Gone $userDir "用户范围恢复目录"
+          if (Test-Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.crash-app") {
+            throw "用户范围 recover 后 HKCU 登记残留"
+          }
+          Write-Host "用户范围中断恢复 OK"
+
+          # 6) 旧包兼容：v0.1.2 / v0.5.0 正式资产 inspect、安装、被新版覆盖升级、卸载零残留
+          $oldDir = Join-Path $root "old-install"
+          $helloKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app"
+          foreach ($old in @(
+            @{ Tag = "v0.1.2"; Asset = "HelloSetup.exe" },
+            @{ Tag = "v0.5.0"; Asset = "HelloSetup-win-x64.exe" }
+          )) {
+            $oldSetup = Join-Path $root "HelloSetup-$($old.Tag).exe"
+            Invoke-WebRequest "https://github.com/wzyzy0v0/DropKit/releases/download/$($old.Tag)/$($old.Asset)" -OutFile $oldSetup
+            $inspect = .\target\release\dropkit.exe inspect $oldSetup --json | ConvertFrom-Json
+            if ($inspect.format_version -ne 1) { throw "旧包 $($old.Tag) format_version 应为 1" }
+            Expect (Run $oldSetup @("/silent", "`"/dir=$oldDir`"")) 0 "旧包 $($old.Tag) 静默安装"
+            if (-not (Test-Path "$oldDir\hello.txt")) { throw "旧包 $($old.Tag) 安装文件缺失" }
+            Expect (Run $env:GUI_SETUP_EXE @("/silent", "`"/dir=$oldDir`"")) 0 "新版覆盖升级旧包 $($old.Tag)"
+            Expect (Run "$oldDir\uninstall.exe" @("/silent")) 0 "覆盖升级后卸载 $($old.Tag)"
+            Wait-Gone $oldDir "旧包 $($old.Tag) 卸载目录"
+            if (Test-Path $helloKey) { throw "旧包 $($old.Tag) 卸载登记残留" }
+            Write-Host "旧包 $($old.Tag) 兼容 OK：inspect/安装/覆盖升级/卸载零残留"
+          }
+          # 7) 旧 stub（v0.5.0）装新工具打出的包
+          $oldStub = Join-Path $root "dropkit-stub-v0.5.0.exe"
+          Invoke-WebRequest "https://github.com/wzyzy0v0/DropKit/releases/download/v0.5.0/dropkit-stub-win-x64.exe" -OutFile $oldStub
+          $newWithOldStub = Join-Path $root "HelloSetup-newmanifest-oldstub.exe"
+          .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub $oldStub --out $newWithOldStub
+          if ($LASTEXITCODE -ne 0) { throw "旧 stub 打包失败" }
+          Expect (Run $newWithOldStub @("/silent", "`"/dir=$oldDir`"")) 0 "旧 stub 安装新包"
+          if (-not (Test-Path "$oldDir\hello.txt")) { throw "旧 stub 安装文件缺失" }
+          Expect (Run "$oldDir\uninstall.exe" @("/silent")) 0 "旧 stub 包卸载"
+          Wait-Gone $oldDir "旧 stub 包卸载目录"
+          if (Test-Path $helloKey) { throw "旧 stub 包卸载登记残留" }
+          Write-Host "旧 stub 装新包 OK"
+          Write-Host "v1.0 中断恢复与旧包兼容全部通过"
+
+      - name: Melo/HaloLite 迁移验证（最新版重打包真机装卸）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run([string]$Exe, [string[]]$SetupArgs) {
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs
+            return $p.ExitCode
+          }
+          function Expect([int]$Got, [int]$Want, [string]$What) {
+            if ($Got -ne $Want) { throw "$What 退出码应为 $Want，实际 $Got" }
+            Write-Host "$What OK（$Got）"
+          }
+          function Wait-Gone([string]$Path, [string]$What) {
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Test-Path $Path) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $Path) { throw "$What 残留: $Path" }
+          }
+          $migRoot = Join-Path $env:RUNNER_TEMP "migration"
+          New-Item -ItemType Directory -Force $migRoot | Out-Null
+          $apps = @(
+            @{ Name = "Melo"; Repo = "Melo-Music"; Pattern = "Melo-Setup-*-x64.exe";
+               MainExe = "Melo.exe"; Id = "com.wzyzy0v0.melo"; Publisher = "wzyzy0v0"; Kind = "dropkit" },
+            @{ Name = "HaloLite"; Repo = "HaloLite"; Pattern = "HaloLite-Setup-*-x64.exe";
+               MainExe = "HaloLite.exe"; Id = "com.wzyzy0v0.halolite"; Publisher = "wzyzy0v0"; Kind = "inno" }
+          )
+          foreach ($app in $apps) {
+            $release = Invoke-RestMethod "https://api.github.com/repos/wzyzy0v0/$($app.Repo)/releases/latest" -Headers @{ "User-Agent" = "dropkit-ci" }
+            $version = $release.tag_name.TrimStart("v")
+            $asset = $release.assets | Where-Object { $_.name -like $app.Pattern } | Select-Object -First 1
+            if (-not $asset) { throw "$($app.Name) 最新 Release 无匹配资产 $($app.Pattern)" }
+            Write-Host "=== $($app.Name) $version 官方资产 $($asset.name) $($asset.size) bytes ==="
+            $work = Join-Path $migRoot $app.Name
+            New-Item -ItemType Directory -Force $work | Out-Null
+            $officialSetup = Join-Path $work $asset.name
+            Invoke-WebRequest $asset.browser_download_url -OutFile $officialSetup
+            $officialDir = Join-Path $work "official"
+            if ($app.Kind -eq "dropkit") {
+              Expect (Run $officialSetup @("/silent", "`"/dir=$officialDir`"")) 0 "$($app.Name) 官方包静默安装"
+            } else {
+              Expect (Run $officialSetup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/DIR=$officialDir`"")) 0 "$($app.Name) 官方包静默安装"
+            }
+            if (-not (Test-Path (Join-Path $officialDir $app.MainExe))) { throw "$($app.Name) 官方安装主程序缺失" }
+            # 收集 payload（排除卸载器与状态目录），作为迁移打包源
+            $payload = Join-Path $work "payload"
+            New-Item -ItemType Directory -Force $payload | Out-Null
+            $files = Get-ChildItem $officialDir -Recurse -File | Where-Object {
+              $_.Name -notin @("uninstall.exe", "unins000.exe", "unins000.dat") -and
+              $_.FullName -notmatch "\\\.dropkit\\"
+            }
+            foreach ($file in $files) {
+              $rel = $file.FullName.Substring($officialDir.Length + 1)
+              $dest = Join-Path $payload $rel
+              New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+              Copy-Item $file.FullName $dest
+            }
+            $payloadBytes = ($files | Measure-Object Length -Sum).Sum
+            Write-Host "$($app.Name) payload: $($files.Count) 文件, $payloadBytes bytes"
+            # 官方卸载（迁移验证不替换官方 Release，只取 payload）
+            if ($app.Kind -eq "dropkit") {
+              Expect (Run (Join-Path $officialDir "uninstall.exe") @("/silent")) 0 "$($app.Name) 官方卸载"
+            } else {
+              Expect (Run (Join-Path $officialDir "unins000.exe") @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")) 0 "$($app.Name) 官方卸载"
+            }
+            Wait-Gone (Join-Path $officialDir $app.MainExe) "$($app.Name) 官方卸载主程序"
+            if (Test-Path $officialDir) { Remove-Item -Recurse -Force $officialDir }
+            # 图标：从主程序提取，失败则无图标打包
+            $iconLine = ""
+            try {
+              Add-Type -AssemblyName System.Drawing
+              $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Join-Path $payload $app.MainExe))
+              if ($icon) {
+                $fs = [IO.File]::Create((Join-Path $work "app.ico"))
+                $icon.Save($fs); $fs.Close()
+                $iconLine = 'icon = "app.ico"'
+              }
+            } catch { Write-Host "$($app.Name) 图标提取失败，无图标打包: $_" }
+            Set-Content (Join-Path $work "license.txt") "$($app.Name) $version migration validation package built with DropKit. See the upstream repository for license terms."
+            $toml = [System.Collections.Generic.List[string]]::new()
+            $toml.Add("[app]")
+            $toml.Add("name = `"$($app.Name)`"")
+            $toml.Add("version = `"$version`"")
+            $toml.Add("publisher = `"$($app.Publisher)`"")
+            $toml.Add("id = `"$($app.Id)`"")
+            $toml.Add("main_exe = `"$($app.MainExe)`"")
+            $toml.Add("scope = `"machine`"")
+            if ($iconLine) { $toml.Add($iconLine) }
+            $toml.Add("[[components]]")
+            $toml.Add("id = `"core`"")
+            $toml.Add("title = `"核心文件`"")
+            $toml.Add("required = true")
+            foreach ($file in (Get-ChildItem $payload -Recurse -File)) {
+              $rel = $file.FullName.Substring($payload.Length + 1).Replace("\", "/")
+              $toml.Add("[[files]]")
+              $toml.Add("source = `"payload/$rel`"")
+              $toml.Add("dest = `"$rel`"")
+              $toml.Add("component = `"core`"")
+            }
+            $toml.Add("[[shortcuts]]")
+            $toml.Add("name = `"$($app.Name)`"")
+            $toml.Add("target = `"$($app.MainExe)`"")
+            $toml.Add("location = `"desktop`"")
+            $toml.Add("[[shortcuts]]")
+            $toml.Add("name = `"$($app.Name)`"")
+            $toml.Add("target = `"$($app.MainExe)`"")
+            $toml.Add("location = `"start_menu`"")
+            $toml.Add("[ui]")
+            $toml.Add("license = `"license.txt`"")
+            $toml.Add("min_progress_ms = 0")
+            $config = Join-Path $work "installer.toml"
+            $toml | Set-Content $config -Encoding utf8
+            $setup = Join-Path $migRoot "$($app.Name)-Setup-$version-DropKit-x64.exe"
+            .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out $setup
+            if ($LASTEXITCODE -ne 0) { throw "$($app.Name) DropKit 打包失败" }
+            $setupInfo = Get-Item $setup
+            $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+            Write-Host "MIGRATION_PACKAGE $($app.Name) $version $($setupInfo.Name) $($setupInfo.Length) bytes sha256=$setupHash"
+            "迁移包 $($app.Name) $version：$($setupInfo.Name) $($setupInfo.Length) bytes，SHA-256 $setupHash" >> $env:GITHUB_STEP_SUMMARY
+            $dir = Join-Path $work "install"
+            $regKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($app.Id)"
+            $shortcut = Join-Path $env:PUBLIC "Desktop\$($app.Name).lnk"
+            # 静默装卸
+            Expect (Run $setup @("/silent", "`"/dir=$dir`"")) 0 "$($app.Name) 迁移包静默安装"
+            if (-not (Test-Path (Join-Path $dir $app.MainExe))) { throw "$($app.Name) 迁移包主程序缺失" }
+            $state = Get-Content "$dir\.dropkit\state.json" -Raw | ConvertFrom-Json
+            if ($state.version -ne $version) { throw "$($app.Name) state 版本应为 $version" }
+            Expect (Run $setup @("/verify", "`"/dir=$dir`"")) 0 "$($app.Name) 迁移包 verify 无漂移"
+            Expect (Run "$dir\uninstall.exe" @("/silent")) 0 "$($app.Name) 迁移包静默卸载"
+            Wait-Gone $dir "$($app.Name) 静默卸载目录"
+            if (Test-Path $regKey) { throw "$($app.Name) 静默卸载登记残留" }
+            if (Test-Path $shortcut) { throw "$($app.Name) 静默卸载快捷方式残留" }
+            Write-Host "$($app.Name) 静默装卸零残留 OK"
+            # GUI 装卸（WinUI 向导）
+            .\.github\scripts\gui-test.ps1 -SetupExe $setup -InstallDir $dir -Mode winui -ScreenshotDir $env:SCREENSHOT_DIR -ShotPrefix "$($app.Name)-" -CustomFlow none -VerifyFile $app.MainExe
+            if (-not (Test-Path (Join-Path $dir $app.MainExe))) { throw "$($app.Name) GUI 安装主程序缺失" }
+            .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $dir "uninstall.exe") -InstallDir $dir -Mode uninstall-winui -ScreenshotDir $env:SCREENSHOT_DIR -ShotPrefix "$($app.Name)-" -VerifyFile $app.MainExe
+            Wait-Gone $dir "$($app.Name) GUI 卸载目录"
+            if (Test-Path $regKey) { throw "$($app.Name) GUI 卸载登记残留" }
+            if (Test-Path $shortcut) { throw "$($app.Name) GUI 卸载快捷方式残留" }
+            Write-Host "$($app.Name) GUI 装卸零残留 OK"
+          }
+          Write-Host "Melo/HaloLite 迁移验证全部通过"
+
+      - name: 上传迁移验证包
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-migration-packages
+          path: ${{ runner.temp }}\migration\*.exe
+          if-no-files-found: error
+
       - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
         if: always()
         run: |
@@ -1929,3 +2237,126 @@ jobs:
           while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
           if (Test-Path $dir) { throw "ARM64 卸载后残留" }
           Write-Host "ARM64 静默装卸零残留 OK"
+      - name: ARM64 矩阵（双范围/升级/降级/修复/passive/中断恢复）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run([string]$Exe, [string[]]$SetupArgs) {
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs
+            return $p.ExitCode
+          }
+          function Expect([int]$Got, [int]$Want, [string]$What) {
+            if ($Got -ne $Want) { throw "$What 退出码应为 $Want，实际 $Got" }
+            Write-Host "$What OK（$Got）"
+          }
+          function Wait-Gone([string]$Path, [string]$What) {
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path $Path) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+            if (Test-Path $Path) { throw "$What 残留: $Path" }
+          }
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-arm64-matrix"
+          New-Item -ItemType Directory -Force "$root\src" | Out-Null
+          Set-Content "$root\src\a.txt" "v1" -NoNewline
+          $config = Join-Path $root "installer.toml"
+          @"
+          [app]
+          name = "Arm App"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "com.example.arm-app"
+          main_exe = "a.txt"
+          scope = "both"
+          default_scope = "user"
+          arch = "arm64"
+          [[files]]
+          source = "src/a.txt"
+          dest = "a.txt"
+          "@ | Set-Content $config
+          $setup1 = Join-Path $root "ArmSetup-1.0.0.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup1
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 矩阵包打包失败" }
+          Set-Content "$root\src\a.txt" "v2" -NoNewline
+          (Get-Content $config -Raw).Replace('version = "1.0.0"', 'version = "2.0.0"') | Set-Content $config
+          $setup2 = Join-Path $root "ArmSetup-2.0.0.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup2
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 矩阵包 v2 打包失败" }
+          $userDir = Join-Path $root "user-install"
+          $machineDir = Join-Path $root "machine-install"
+          # 用户范围：安装/升级/降级拒绝/verify/repair/passive/卸载
+          Expect (Run $setup1 @("/silent", "/scope=user", "`"/dir=$userDir`"")) 0 "ARM64 user 安装"
+          Expect (Run $setup2 @("/silent", "/scope=user", "`"/dir=$userDir`"")) 0 "ARM64 user 升级"
+          if ((Get-Content "$userDir\a.txt" -Raw) -ne "v2") { throw "ARM64 升级后 a.txt 应为 v2" }
+          Expect (Run $setup1 @("/silent", "/scope=user", "`"/dir=$userDir`"")) 6 "ARM64 降级拒绝"
+          Remove-Item "$userDir\a.txt"
+          Expect (Run $setup2 @("/verify", "`"/dir=$userDir`"")) 8 "ARM64 verify 漂移"
+          Expect (Run "$userDir\uninstall.exe" @("/repair", "/silent")) 0 "ARM64 repair"
+          Expect (Run $setup2 @("/verify", "`"/dir=$userDir`"")) 0 "ARM64 repair 后 verify"
+          Expect (Run "$userDir\uninstall.exe" @("/silent")) 0 "ARM64 user 卸载"
+          Wait-Gone $userDir "ARM64 user 卸载目录"
+          if (Test-Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.arm-app") {
+            throw "ARM64 user 卸载登记残留"
+          }
+          # 系统范围 passive + 中断恢复
+          Expect (Run $setup1 @("/passive", "/scope=machine", "`"/dir=$machineDir`"")) 0 "ARM64 machine passive 安装"
+          $env:DROPKIT_TEST_CRASH_AFTER_STEPS = "1"
+          Expect (Run $setup2 @("/silent", "/scope=machine", "`"/dir=$machineDir`"")) 101 "ARM64 升级中途被杀"
+          Remove-Item Env:DROPKIT_TEST_CRASH_AFTER_STEPS
+          if (-not (Test-Path "$machineDir\.dropkit\journal.json")) { throw "ARM64 被杀后 journal 应留下" }
+          Expect (Run $setup2 @("/recover", "/silent", "`"/dir=$machineDir`"")) 0 "ARM64 /recover"
+          if ((Get-Content "$machineDir\a.txt" -Raw) -ne "v1") { throw "ARM64 recover 后 a.txt 应恢复 v1" }
+          Expect (Run $setup2 @("/silent", "/scope=machine", "`"/dir=$machineDir`"")) 0 "ARM64 恢复后升级"
+          Expect (Run "$machineDir\uninstall.exe" @("/silent")) 0 "ARM64 machine 卸载"
+          Wait-Gone $machineDir "ARM64 machine 卸载目录"
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.arm-app") {
+            throw "ARM64 machine 卸载登记残留"
+          }
+          Write-Host "ARM64 矩阵全部通过"
+
+      - name: 安装 .NET 10 SDK（ARM64 WinUI 前端）
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: ARM64 双前端 GUI 装卸
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-arm64 --self-contained false -o ui\publish
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 WinUI 前端发布失败" }
+          $pkg = Get-AppxPackage -Name "Microsoft.WindowsAppRuntime.2" -ErrorAction SilentlyContinue
+          if (-not $pkg) {
+            $installer = Join-Path $env:RUNNER_TEMP "WindowsAppRuntimeInstall-arm64.exe"
+            Invoke-WebRequest "https://aka.ms/windowsappsdk/2.7/latest/windowsappruntimeinstall-arm64.exe" -OutFile $installer
+            $p = Start-Process $installer -ArgumentList "--quiet" -Wait -PassThru
+            Write-Host "WindowsAppRuntimeInstall arm64 退出码: $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw "ARM64 Windows App Runtime 安装失败" }
+          }
+          $cfgDir = Join-Path $env:RUNNER_TEMP "hello-arm64-gui"
+          Copy-Item -Recurse examples\hello-app $cfgDir
+          (Get-Content "$cfgDir\installer.toml" -Raw) -replace '(?m)^(main_exe.*)$', "`$1`narch = `"arm64`"" | Set-Content "$cfgDir\installer.toml"
+          $setup = Join-Path $env:RUNNER_TEMP "HelloSetup-arm64-gui.exe"
+          .\target\release\dropkit.exe build "$cfgDir\installer.toml" --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out $setup
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 带界面打包失败" }
+          $shots = Join-Path $env:RUNNER_TEMP "dropkit-screenshots-arm64"
+          $dir = Join-Path $env:RUNNER_TEMP "HelloAppArm64Gui"
+          .\.github\scripts\gui-test.ps1 -SetupExe $setup -InstallDir $dir -Mode winui -ScreenshotDir $shots
+          .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $dir "uninstall.exe") -InstallDir $dir -Mode uninstall-winui -ScreenshotDir $shots
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir) { throw "ARM64 WinUI GUI 卸载残留" }
+          $dir2 = Join-Path $env:RUNNER_TEMP "HelloAppArm64Fallback"
+          .\.github\scripts\gui-test.ps1 -SetupExe $setup -InstallDir $dir2 -Mode fallback -ScreenshotDir $shots
+          .\.github\scripts\gui-test.ps1 -SetupExe (Join-Path $dir2 "uninstall.exe") -InstallDir $dir2 -Mode uninstall-fallback -ScreenshotDir $shots
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $dir2) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir2) { throw "ARM64 回退 GUI 卸载残留" }
+          if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\com.example.hello-app") {
+            throw "ARM64 GUI 卸载登记残留"
+          }
+          Write-Host "ARM64 双前端 GUI 装卸零残留 OK"
+
+      - name: 上传 ARM64 GUI 截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dropkit-gui-screenshots-arm64
+          path: ${{ runner.temp }}\dropkit-screenshots-arm64\*
+          if-no-files-found: ignore

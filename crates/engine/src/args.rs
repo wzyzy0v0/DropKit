@@ -57,6 +57,8 @@ pub struct InstallerArgs {
     pub lang: Option<String>,
     pub repair: bool,
     pub verify: bool,
+    /// Roll back an interrupted install/update transaction.
+    pub recover: bool,
     pub keep_user_data: bool,
     pub answers: Option<PathBuf>,
     pub disable_hooks: bool,
@@ -93,6 +95,9 @@ Usage: setup.exe [options]
   /keep-user-data    with /uninstall: keep user files in the folder
   /repair            repair the installed application
   /verify            check installed files/integration, report drift
+  /recover           roll back an interrupted install/update
+                     (also runs automatically before install,
+                     update, repair and uninstall)
   /allow-downgrade   allow installing an older version over a newer one
   /check-update      check the update feed and report (no changes)
   /update            download and apply the newest update
@@ -155,6 +160,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
             "lang" => out.lang = Some(need_value(&key, &value)?),
             "repair" => out.repair = true,
             "verify" => out.verify = true,
+            "recover" => out.recover = true,
             "keep-user-data" => out.keep_user_data = true,
             "answers" => out.answers = Some(PathBuf::from(need_value(&key, &value)?)),
             "disable-hooks" => out.disable_hooks = true,
@@ -230,13 +236,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
         out.check_update,
         out.repair,
         out.verify,
+        out.recover,
     ]
     .iter()
     .filter(|m| **m)
     .count();
     if modes > 1 {
         return Err(Error::InvalidArgs(
-            "/uninstall, /update, /check-update, /repair and /verify are mutually exclusive".into(),
+            "/uninstall, /update, /check-update, /repair, /verify and /recover are mutually exclusive".into(),
         ));
     }
     if out.norestart && out.forcerestart {

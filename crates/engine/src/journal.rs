@@ -1,8 +1,13 @@
 //! Write-ahead journal for install transactions and the installed-state file.
 //!
 //! Rule: record the undo step to disk *before* performing the action.
-//! If anything fails (or the process dies), replaying the journal in
-//! reverse restores the previous state instead of leaving a half install.
+//! If anything fails, replaying the journal in reverse restores the
+//! previous state instead of leaving a half install. If the process
+//! itself dies mid-transaction (killed, crash, power loss), the journal
+//! file stays behind; the next install / update / uninstall / repair
+//! run — or an explicit `/recover` — replays it before doing anything
+//! else (see `install::recover_pending`). Journal writes are atomic
+//! (temp file + rename) so a kill during a journal write cannot tear it.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -161,8 +166,41 @@ pub struct RegistryRecord {
     pub previous_expand: bool,
 }
 
+/// Transaction header recorded in the journal from v1.0
+/// (`journal_schema` 2). Journals written by older versions carry no
+/// header; recovery then infers scope/app from `state.json` when it
+/// exists and defaults to machine scope otherwise.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct JournalHeader {
+    /// Journal format version; absent/0 in pre-1.0 journals, 2 now.
+    #[serde(default)]
+    pub journal_schema: u32,
+    /// `install`, `repair` or `update`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub operation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::config::InstallScope>,
+    /// Version installed before the transaction; empty = fresh install.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_version: String,
+    /// Version the transaction was installing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to_version: String,
+    /// True when the install directory did not exist before the
+    /// transaction, so recovery may remove it once it is empty again.
+    #[serde(default)]
+    pub install_dir_created: bool,
+}
+
+/// Current journal format version written by this engine.
+pub const JOURNAL_SCHEMA: u32 = 2;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(flatten)]
+    pub header: JournalHeader,
     pub entries: Vec<Undo>,
     #[serde(skip)]
     path: PathBuf,
@@ -174,10 +212,16 @@ pub struct Journal {
 
 impl Journal {
     pub fn create(dir: &Path) -> Result<Self> {
+        Self::create_with_header(dir, JournalHeader::default())
+    }
+
+    pub fn create_with_header(dir: &Path, mut header: JournalHeader) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let backup_dir = dir.join("backup");
         std::fs::create_dir_all(&backup_dir)?;
+        header.journal_schema = JOURNAL_SCHEMA;
         let journal = Journal {
+            header,
             entries: Vec::new(),
             path: dir.join("journal.json"),
             backup_dir,
@@ -185,6 +229,33 @@ impl Journal {
         };
         journal.persist()?;
         Ok(journal)
+    }
+
+    /// Path of the journal file for an install directory.
+    pub fn journal_path(install_dir: &Path) -> PathBuf {
+        InstalledState::state_dir(install_dir).join("journal.json")
+    }
+
+    /// Read a leftover journal without touching anything. `Ok(None)`
+    /// means no interrupted transaction is pending. A journal that
+    /// exists but cannot be parsed is an error: recovery must never
+    /// silently discard the only record of a half-finished install.
+    pub fn load_pending(install_dir: &Path) -> Result<Option<Journal>> {
+        let path = Self::journal_path(install_dir);
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut journal: Journal = serde_json::from_slice(&data).map_err(|e| {
+            crate::error::Error::Install(format!(
+                "pending transaction journal {} is unreadable ({e});                  refusing to continue over a half-finished install —                  inspect or remove the journal manually, then retry",
+                path.display()
+            ))
+        })?;
+        journal.path = path;
+        journal.backup_dir = InstalledState::state_dir(install_dir).join("backup");
+        Ok(Some(journal))
     }
 
     pub fn backup_dir(&self) -> &Path {
@@ -206,7 +277,18 @@ impl Journal {
     fn persist(&self) -> Result<()> {
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| crate::error::Error::Install(format!("journal serialize: {e}")))?;
-        std::fs::write(&self.path, json)?;
+        // Atomic replace: a kill mid-write leaves either the old or
+        // the new journal, never a torn one.
+        let tmp = self
+            .path
+            .with_file_name(format!("journal.json.tmp-{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
@@ -321,5 +403,53 @@ mod tests {
         journal.commit();
         assert!(!dir.join("journal.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_journal_roundtrip_and_old_format() {
+        let root = std::env::temp_dir().join(format!("dropkit-journal2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install_dir = root.join("app");
+        let state_dir = InstalledState::state_dir(&install_dir);
+        // No journal: nothing pending.
+        assert!(Journal::load_pending(&install_dir).unwrap().is_none());
+        // Pre-1.0 journal: entries only, no header.
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("journal.json"),
+            r#"{"entries":[{"undo":"remove_path","path":"/tmp/x"}]}"#,
+        )
+        .unwrap();
+        let old = Journal::load_pending(&install_dir).unwrap().unwrap();
+        assert_eq!(old.header.journal_schema, 0);
+        assert_eq!(old.entries.len(), 1);
+        // Current journal: header survives the round trip.
+        let mut journal = Journal::create_with_header(
+            &state_dir,
+            JournalHeader {
+                operation: "install".into(),
+                app_id: "hello-app".into(),
+                scope: Some(crate::config::InstallScope::User),
+                from_version: "1.0.0".into(),
+                to_version: "1.1.0".into(),
+                install_dir_created: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        journal
+            .record(Undo::RemovePath {
+                path: PathBuf::from("/tmp/y"),
+            })
+            .unwrap();
+        let loaded = Journal::load_pending(&install_dir).unwrap().unwrap();
+        assert_eq!(loaded.header.journal_schema, JOURNAL_SCHEMA);
+        assert_eq!(loaded.header.operation, "install");
+        assert_eq!(loaded.header.from_version, "1.0.0");
+        assert_eq!(loaded.header.scope, Some(crate::config::InstallScope::User));
+        // A torn journal is an error, never silently discarded.
+        std::fs::write(state_dir.join("journal.json"), b"{not json").unwrap();
+        assert!(Journal::load_pending(&install_dir).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

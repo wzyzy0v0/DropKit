@@ -48,11 +48,12 @@ pub use hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallbac
 pub use install::{
     default_install_dir, default_install_dir_for_scope, detect_existing_install,
     detect_existing_installs, install, install_with_hooks, install_with_progress,
-    resolve_install_dir, resolve_install_dir_for_scope, resolve_scope, uninstall,
-    uninstall_with_hooks, uninstall_with_options, uninstall_with_progress, ExistingInstall,
-    InstallOptions, Progress, UninstallOptions,
+    pending_journal_header, recover_pending, resolve_install_dir, resolve_install_dir_for_scope,
+    resolve_scope, uninstall, uninstall_with_hooks, uninstall_with_options,
+    uninstall_with_progress, ExistingInstall, InstallOptions, Progress, RecoveryReport,
+    UninstallOptions,
 };
-pub use journal::InstalledState;
+pub use journal::{InstalledState, JournalHeader, JOURNAL_SCHEMA};
 pub use package::{
     build_package, build_package_with_frontend, collect_files, collect_frontend_files,
     pe_machine_arch, read_app_icon, read_license_text, read_license_texts, read_locales,

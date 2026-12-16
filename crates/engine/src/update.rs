@@ -29,7 +29,7 @@ use crate::config::{compare_versions, is_safe_relative, parse_version, Installer
 use crate::error::{Error, Result};
 use crate::hooks::{LogCallback, ProgressCallback};
 use crate::install::Progress;
-use crate::journal::{InstalledState, Journal, Undo};
+use crate::journal::{InstalledState, Journal, JournalHeader, Undo};
 use crate::platform::{Platform, UninstallInfo};
 
 /// Top level of the feed document served at `[update] feed_url`.
@@ -585,6 +585,9 @@ pub fn check_update_options(
     timeout_secs: u64,
     log: &mut LogCallback,
 ) -> Result<UpdateCheck> {
+    if crate::install::pending_journal_header(install_dir).is_some() {
+        log("warning: an interrupted transaction is pending recovery;              run /recover, /update, /repair or reinstall to roll it back");
+    }
     let state = load_state(spec, install_dir)?;
     let channel = options
         .channel
@@ -817,6 +820,8 @@ pub fn apply_update_options(
             message,
         });
     };
+    // Roll back an interrupted install/update before reading state.
+    crate::install::recover_pending(install_dir, platform, log)?;
     report(2, "checking for updates".into(), progress);
     let check = check_update_options(spec, install_dir, options, 900, log)?;
     let state = check.state.clone();
@@ -1047,7 +1052,18 @@ fn apply_plan(
     log: &mut LogCallback,
 ) -> Result<()> {
     let state_dir = InstalledState::state_dir(install_dir);
-    let journal = Journal::create(&state_dir)?;
+    let journal = Journal::create_with_header(
+        &state_dir,
+        JournalHeader {
+            operation: "update".to_string(),
+            app_id: spec.app.id.clone(),
+            scope: Some(state.scope),
+            from_version: state.version.clone(),
+            to_version: plan.release.version.clone(),
+            install_dir_created: false,
+            ..Default::default()
+        },
+    )?;
     let mut txn = crate::install::Txn::new(journal, platform);
     let selected: std::collections::HashSet<String> = state.components.iter().cloned().collect();
     let empty_accounts = std::collections::BTreeMap::new();

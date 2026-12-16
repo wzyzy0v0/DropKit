@@ -120,6 +120,7 @@ fn main() -> ProcExit {
         && !args.check_update
         && !args.repair
         && !args.verify
+        && !args.recover
     {
         if let Ok(exe) = std::env::current_exe() {
             if exe.file_stem().map(|s| s == "uninstall").unwrap_or(false) {
@@ -151,6 +152,9 @@ fn main() -> ProcExit {
 
     if args.verify {
         return run_verify(&args, platform.as_ref());
+    }
+    if args.recover {
+        return run_console(&args, platform.as_ref());
     }
     if args.check_update {
         // Read-only query: no elevation, no GUI, always prints.
@@ -471,6 +475,8 @@ fn operation_name(args: &InstallerArgs) -> &'static str {
         "repair"
     } else if args.verify {
         "verify"
+    } else if args.recover {
+        "recover"
     } else if args.check_update {
         "check-update"
     } else {
@@ -671,7 +677,13 @@ fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
         .as_ref()
         .map(|s| s.app.version.clone())
         .unwrap_or_default();
-    let target_dir: Option<PathBuf> = if args.uninstall {
+    let target_dir: Option<PathBuf> = if args.uninstall
+        || (args.recover
+            && self_exe
+                .as_ref()
+                .and_then(|p| p.file_stem().map(|s| s == "uninstall"))
+                .unwrap_or(false))
+    {
         args.dir.clone().or_else(|| {
             self_exe
                 .as_ref()
@@ -692,7 +704,18 @@ fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
         .and_then(|dir| InstalledState::load(dir));
 
     // Scope resolution for the elevation decision.
-    let scope: Option<InstallScope> = if args.uninstall || args.update || args.repair {
+    let scope: Option<InstallScope> = if args.recover {
+        state
+            .as_ref()
+            .map(|s| s.scope)
+            .or_else(|| {
+                target_dir
+                    .as_ref()
+                    .and_then(|dir| engine::pending_journal_header(dir))
+                    .and_then(|header| header.scope)
+            })
+            .or(args.scope)
+    } else if args.uninstall || args.update || args.repair {
         state.as_ref().map(|s| s.scope).or(args.scope)
     } else if let Some(spec) = &spec {
         match resolve_scope(
@@ -770,7 +793,22 @@ fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
     let previous_version = state.as_ref().map(|s| s.version.clone());
 
     let result: engine::Result<PathBuf> = (|| {
-        if args.update {
+        if args.recover {
+            let dir = target_dir
+                .clone()
+                .ok_or_else(|| Error::InvalidArgs("cannot determine install directory".into()))?;
+            let mut log = |msg: &str| oplog.line(msg);
+            match engine::recover_pending(&dir, platform, &mut log)? {
+                Some(report) => {
+                    oplog.line(&format!(
+                        "recovered interrupted {} ({} step(s) replayed)",
+                        report.operation, report.entries_replayed
+                    ));
+                }
+                None => oplog.line("no interrupted transaction to recover"),
+            }
+            Ok(dir)
+        } else if args.update {
             let spec = spec
                 .clone()
                 .ok_or_else(|| Error::Payload("update needs a packaged installer".into()))?;

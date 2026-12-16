@@ -33,6 +33,12 @@ pub fn verify_install(
         ))
     })?;
     let mut items = Vec::new();
+    if crate::install::pending_journal_header(install_dir).is_some() {
+        items.push(drift(
+            "pending_journal",
+            "interrupted transaction awaiting recovery (/recover)".to_string(),
+        ));
+    }
     for file in &state.files {
         if file == "uninstall.exe" {
             continue;
