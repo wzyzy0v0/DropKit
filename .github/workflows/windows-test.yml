@@ -1821,7 +1821,8 @@ jobs:
           if ($manifests.Count -ne 3) { throw "winget 清单不是 3 份: $($manifests.Count)" }
           if (Get-Command winget -ErrorAction SilentlyContinue) {
             winget validate --manifest "$work\winget" | Write-Host
-            Write-Host "winget validate 退出码 $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { throw "winget validate 失败，退出码 $LASTEXITCODE" }
+            Write-Host "winget validate OK"
           } else { Write-Host "runner 无 winget，跳过 validate（清单已生成 3 份）" }
           # 审计日志
           $audit = "$env:ProgramData\DropKit\audit\com.dropkit.ci-v05.jsonl"

@@ -125,7 +125,15 @@ pub(crate) fn stop_services(
     log: &mut LogCallback,
 ) -> Vec<ServiceSnapshot> {
     let mut names: Vec<String> = previous.services.iter().map(|s| s.name.clone()).collect();
-    for svc in &ctx.spec.services {
+    // Declared-but-unrecorded services only belong to a machine
+    // install; a user-scope operation must not stop the coexisting
+    // machine install's service.
+    let declared: &[crate::config::ServiceEntry] = if ctx.scope == InstallScope::Machine {
+        &ctx.spec.services
+    } else {
+        &[]
+    };
+    for svc in declared {
         if !names.contains(&svc.name) {
             names.push(svc.name.clone());
         }

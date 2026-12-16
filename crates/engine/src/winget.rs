@@ -117,7 +117,7 @@ pub fn generate_manifests(
         )]));
     }
     let manifest_version = if options.manifest_version.is_empty() {
-        "1.12.0"
+        "1.9.0"
     } else {
         &options.manifest_version
     };

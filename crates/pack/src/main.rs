@@ -265,7 +265,7 @@ enum Command {
         /// Lay out as manifests/<letter>/<Publisher>/<Package>/<version>
         #[arg(long)]
         repo_layout: bool,
-        #[arg(long, default_value = "1.6.0")]
+        #[arg(long, default_value = "1.9.0")]
         manifest_version: String,
         #[arg(long)]
         release_notes_url: Option<String>,
