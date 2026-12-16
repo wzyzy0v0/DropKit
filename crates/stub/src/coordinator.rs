@@ -485,7 +485,21 @@ fn run_winui(
             frontend_gone = true;
         }
     });
-    wait_child_exit(&mut child, Duration::from_secs(5));
+    // The front end shows a result page after done/error and waits
+    // for the user to click Finish; killing it seconds after the
+    // worker finishes would yank the window away (large packages
+    // can also take a while to drain progress/log messages before
+    // the result page renders). Wait for the front end to exit on
+    // its own, with a generous cap so a wedged front end cannot
+    // hang the coordinator forever.
+    wait_child_exit(
+        &mut child,
+        if frontend_gone {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(3600)
+        },
+    );
     conn.disconnect();
     cleanup(&temp_root);
     WinuiOutcome::Exit(code)
