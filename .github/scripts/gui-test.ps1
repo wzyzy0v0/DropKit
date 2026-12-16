@@ -410,8 +410,24 @@ try {
     }
     Start-Sleep -Milliseconds 1500
     Save-Screenshot "update-progress"
-    Wait-Enabled "FinishButton" 60 | Out-Null
-    Click-Id "FinishButton" "update-done" 60
+    # 完成按钮与更新按钮同属页脚主按钮组，UIA 可能报 Offscreen，
+    # 按名称兜底等待并点击。
+    $deadline = (Get-Date).AddSeconds(60)
+    $finish = $null
+    while ((Get-Date) -lt $deadline -and -not $finish) {
+      foreach ($name in @("Finish", "完成")) {
+        $nameCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+        $candidate = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+          [System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+        if ($candidate -and $candidate.Current.IsEnabled) { $finish = $candidate; break }
+      }
+      if (-not $finish) { Start-Sleep -Milliseconds 500 }
+    }
+    if (-not $finish) { Save-Screenshot "not-found-FinishButton"; throw "找不到完成按钮" }
+    Save-Screenshot "update-done"
+    Invoke-Element $finish
+    Start-Sleep -Milliseconds 800
   } elseif ($Mode -eq "update-fallback") {
     Start-Sleep -Milliseconds 1500
     Assert-NoNewConsole $consoleBefore "update-confirm"
