@@ -2089,9 +2089,11 @@ jobs:
               Add-Type -AssemblyName System.Drawing
               $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Join-Path $payload $app.MainExe))
               if ($icon) {
-                $fs = [IO.File]::Create((Join-Path $work "app.ico"))
-                $icon.Save($fs); $fs.Close()
-                $iconLine = 'icon = "app.ico"'
+                # 提取出的 .ico 可能是旧式低色深帧，引擎不收；转 PNG 用。
+                $bmp = $icon.ToBitmap()
+                $bmp.Save((Join-Path $work "app.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+                $bmp.Dispose()
+                $iconLine = 'icon = "app.png"'
               }
             } catch { Write-Host "$($app.Name) 图标提取失败，无图标打包: $_" }
             Set-Content (Join-Path $work "license.txt") "$($app.Name) $version migration validation package built with DropKit. See the upstream repository for license terms."
