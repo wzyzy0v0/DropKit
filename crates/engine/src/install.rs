@@ -45,14 +45,47 @@ pub struct Progress {
     pub message: String,
 }
 
-pub fn resolve_install_dir(
+/// An existing install of this app found on the machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExistingInstall {
+    pub dir: PathBuf,
+    pub version: String,
+}
+
+/// Locate an existing install of this app: the location recorded
+/// in the system uninstall list first (covers non-default
+/// directories), then the default install directory. A candidate
+/// only counts when its `.dropkit/state.json` exists and names
+/// this app id, so a stale registry entry never redirects an
+/// install into an unrelated folder.
+pub fn detect_existing_install(
     spec: &InstallerSpec,
     platform: &dyn Platform,
-    dir_override: Option<&Path>,
-) -> PathBuf {
-    if let Some(dir) = dir_override {
-        return dir.to_path_buf();
+) -> Option<ExistingInstall> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = platform.registered_install_location(&spec.app.id) {
+        candidates.push(dir);
     }
+    let default_dir = default_install_dir(spec, platform);
+    if !candidates.contains(&default_dir) {
+        candidates.push(default_dir);
+    }
+    for dir in candidates {
+        if let Some(state) = InstalledState::load(&dir) {
+            if state.app_id == spec.app.id {
+                return Some(ExistingInstall {
+                    dir,
+                    version: state.version,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The configured default install directory, ignoring any
+/// existing install.
+pub fn default_install_dir(spec: &InstallerSpec, platform: &dyn Platform) -> PathBuf {
     let template = spec
         .app
         .install_dir
@@ -61,6 +94,23 @@ pub fn resolve_install_dir(
     let program_files = platform.program_files_dir();
     let replaced = template.replace("{ProgramFiles}", &program_files.to_string_lossy());
     PathBuf::from(replaced.replace('\\', std::path::MAIN_SEPARATOR_STR))
+}
+
+/// Where an install goes: explicit override first, then the
+/// existing install's directory (upgrades stay where the old
+/// version lives), then the configured default.
+pub fn resolve_install_dir(
+    spec: &InstallerSpec,
+    platform: &dyn Platform,
+    dir_override: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = dir_override {
+        return dir.to_path_buf();
+    }
+    if let Some(existing) = detect_existing_install(spec, platform) {
+        return existing.dir;
+    }
+    default_install_dir(spec, platform)
 }
 
 fn selected_components(
@@ -341,8 +391,11 @@ pub fn install_with_hooks(
             });
         }
         log(&format!(
-            "upgrading {} {} -> {}",
-            spec.app.name, old.version, spec.app.version
+            "existing install detected: {} {} at {}; upgrading to {}",
+            spec.app.name,
+            old.version,
+            install_dir.display(),
+            spec.app.version
         ));
     }
     if (!spec.associations.is_empty() || !spec.protocols.is_empty()) && spec.app.main_exe.is_none()
@@ -508,11 +561,25 @@ fn install_inner(
         }
     }
 
-    // Uninstaller: a copy of the setup exe itself.
+    // Uninstaller: the uninstaller stub variant (uninstall-badge
+    // file icon) plus this package's payload tail when the
+    // package carries one, otherwise a plain copy of the setup
+    // exe itself. The assembled uninstall.exe is not
+    // Authenticode-signed even when setup is (it is assembled at
+    // install time); the plain-copy path keeps the signature.
     if let Some(self_exe) = &options.self_exe {
         let uninstaller = install_dir.join("uninstall.exe");
         if self_exe != &uninstaller {
-            let data = std::fs::read(self_exe)?;
+            let data = match package.manifest.uninstaller_stub.clone() {
+                Some(entry) => {
+                    let stub = package.read_file(&entry)?;
+                    let tail = package.payload_tail(self_exe)?;
+                    let mut assembled = stub;
+                    assembled.extend_from_slice(&tail);
+                    assembled
+                }
+                None => std::fs::read(self_exe)?,
+            };
             txn.write_file(&uninstaller, &data)?;
         }
         if !installed_files.iter().any(|f| f == "uninstall.exe") {

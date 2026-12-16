@@ -100,6 +100,12 @@ pub trait Platform: Send + Sync {
     fn current_user_sid(&self) -> Option<String> {
         None
     }
+    /// Install location recorded in the system uninstall list for
+    /// `app_id`, when registered. Used to locate an existing
+    /// install that lives outside the default directory.
+    fn registered_install_location(&self, _app_id: &str) -> Option<PathBuf> {
+        None
+    }
     fn register_uninstall(&self, info: &UninstallInfo) -> Result<String>;
     fn unregister_uninstall(&self, app_id: &str) -> Result<()>;
     /// Delete a file after this process exits (running uninstall.exe

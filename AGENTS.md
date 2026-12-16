@@ -85,8 +85,8 @@ cargo clippy --all-targets -- -D warnings
 
 ## 下一步
 
-- v0.1.2 已发布（GitHub Release：图形打包器压缩包、打包 CLI、示例安装包、SHA256SUMS；可执行资产为 CI 内生成的自签证书签名，非受信任证书，stub 保持未签名供打包）；增量更新、依赖检测补装、签名、自定义向导页、图标注入均已落地并经 Windows 真机验证。
-- 后续按需再扩：chunk 级 delta 下载、向导内更新提示。
+- v0.2.0：块级差分增量更新（256 KiB 块、feed 向后兼容）、向导内更新提示（双前端、运行中提示关闭）、打包器保配置（未建模段落逐字保留）、安装器/卸载器线性图标角标与自定义图标、欢迎页高清图标、已有安装自动定位旧目录，均已落地。
+- 注意：带图标时 `uninstall.exe` 由卸载 stub 变体加 payload 在安装时组装，不带 Authenticode 签名（无图标时复制 setup 本体、保留签名）；原生回退向导无 DPI awareness，高缩放下由 Windows 整体缩放。
 
 ## 已知的坑
 

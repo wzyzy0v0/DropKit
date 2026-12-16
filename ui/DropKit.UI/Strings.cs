@@ -25,11 +25,16 @@ public sealed class Strings
 {
     private readonly Dictionary<string, string> _values;
     private readonly bool _isChinese;
+    private readonly string _newVersion;
+    private readonly string _existingVersion;
 
-    private Strings(Dictionary<string, string> values, bool isChinese)
+    private Strings(Dictionary<string, string> values, bool isChinese,
+        string newVersion = "", string existingVersion = "")
     {
         _values = values;
         _isChinese = isChinese;
+        _newVersion = newVersion;
+        _existingVersion = existingVersion;
     }
 
     public bool IsChinese => _isChinese;
@@ -56,7 +61,8 @@ public sealed class Strings
             }
         }
 
-        return new Strings(values, isChinese);
+        return new Strings(values, isChinese,
+            init?.Update?.NewVersion ?? "", init?.ExistingVersion ?? "");
     }
 
     /// <summary>取文案并替换占位符。未知键返回键名本身，便于发现漏配。</summary>
@@ -79,6 +85,10 @@ public sealed class Strings
         {
             text = text.Replace("{dir}", dir, StringComparison.Ordinal);
         }
+
+        text = text
+            .Replace("{new_version}", _newVersion, StringComparison.Ordinal)
+            .Replace("{existing_version}", _existingVersion, StringComparison.Ordinal);
 
         return text;
     }
@@ -149,6 +159,15 @@ public sealed class Strings
         ["uninstall_done_title"] = "卸载完成",
         ["uninstall_done_body"] = "{app} {version} 已卸载。",
         ["uninstall_failed_title"] = "卸载未完成",
+        ["update_title"] = "更新 {app}",
+        ["update_body"] = "已安装 {version}，新版本 {new_version} 可用。更新只下载改动的文件。",
+        ["update"] = "立即更新",
+        ["updating_title"] = "正在更新 {app}",
+        ["update_done_title"] = "更新完成",
+        ["update_done_body"] = "{app} 已更新到 {new_version}。",
+        ["update_failed_title"] = "更新未完成",
+        ["update_notes"] = "查看更新说明",
+        ["existing_version"] = "已安装 {existing_version}，将升级到 {version}。",
         // 前端内部键
         ["window_title_suffix"] = "安装程序",
         ["uninstall_window_suffix"] = "卸载程序",
@@ -157,6 +176,16 @@ public sealed class Strings
         ["info_install_dir"] = "安装目录",
         ["step_uninstall_confirm"] = "确认",
         ["step_uninstall"] = "卸载",
+        ["step_update_confirm"] = "确认",
+        ["step_update"] = "更新",
+        ["update_window_suffix"] = "更新程序",
+        ["updating_hint"] = "请不要关闭窗口。",
+        ["update_error_body"] = "更新失败，已回滚。",
+        ["log_label_update"] = "更新日志",
+        ["update_up_to_date"] = "已是最新版本 {version}。",
+        ["update_running"] = "更新前请先关闭正在运行的应用。",
+        ["info_installed_version"] = "已安装版本",
+        ["info_new_version"] = "新版本",
         ["powered_by"] = "安装程序由 DropKit 驱动",
         ["license_empty"] = "此安装包未提供许可协议文本。",
         ["agree"] = "我已阅读并同意上述许可协议",
@@ -233,6 +262,15 @@ public sealed class Strings
         ["uninstall_done_title"] = "Uninstall Complete",
         ["uninstall_done_body"] = "{app} {version} has been uninstalled.",
         ["uninstall_failed_title"] = "Uninstall Did Not Complete",
+        ["update_title"] = "Update {app}",
+        ["update_body"] = "{version} is installed; {new_version} is available. Only changed files are downloaded.",
+        ["update"] = "Update now",
+        ["updating_title"] = "Updating {app}",
+        ["update_done_title"] = "Update Complete",
+        ["update_done_body"] = "{app} has been updated to {new_version}.",
+        ["update_failed_title"] = "Update Did Not Complete",
+        ["update_notes"] = "View release notes",
+        ["existing_version"] = "{existing_version} is installed; it will be upgraded to {version}.",
         // 前端内部键
         ["window_title_suffix"] = "Setup",
         ["uninstall_window_suffix"] = "Uninstall",
@@ -241,6 +279,16 @@ public sealed class Strings
         ["info_install_dir"] = "Install folder",
         ["step_uninstall_confirm"] = "Confirm",
         ["step_uninstall"] = "Uninstall",
+        ["step_update_confirm"] = "Confirm",
+        ["step_update"] = "Update",
+        ["update_window_suffix"] = "Update",
+        ["updating_hint"] = "Do not close this window.",
+        ["update_error_body"] = "Update failed and was rolled back.",
+        ["log_label_update"] = "Update log",
+        ["update_up_to_date"] = "{version} is already the latest version.",
+        ["update_running"] = "Close the running app before updating.",
+        ["info_installed_version"] = "Installed",
+        ["info_new_version"] = "New version",
         ["powered_by"] = "Powered by DropKit",
         ["license_empty"] = "This package does not include a license text.",
         ["agree"] = "I have read and agree to the license agreement",

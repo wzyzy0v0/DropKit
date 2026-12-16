@@ -798,6 +798,9 @@ jobs:
                               "ComponentPresetBox", "FeedPresetBox", "ChannelBox",
                               "MainExeBrowseButton", "IconBrowseButton",
                               "LicenseBrowseButton", "OutputBrowseButton",
+                              "InstallerIconBox", "InstallerIconBrowseButton",
+                              "InstallerIconPresetBox", "UninstallerIconBox",
+                              "UninstallerIconBrowseButton", "UninstallerIconPresetBox",
                               "DepWarCheck", "DepDotnetCheck", "DepWebView2Check",
                               "DepVcCheck", "FeedUrlBox", "OutputBox")) {
               if (-not (Find-ById $id)) { throw "打包器缺少控件 $id" }
@@ -875,6 +878,16 @@ jobs:
           if (-not ($px.G -gt 100 -and $px.R -lt 80)) {
             throw "打包器生成的安装包图标不是示例应用图标"
           }
+          # 右下角应有下载角标（Azure 像素），主体左上保持原样。
+          $badge = $false
+          for ($y = [int]($bmp.Height * 0.55); $y -lt $bmp.Height; $y++) {
+            for ($x = [int]($bmp.Width * 0.55); $x -lt $bmp.Width; $x++) {
+              $p2 = $bmp.GetPixel($x, $y)
+              if ($p2.B -gt 140 -and $p2.R -lt 90 -and $p2.G -gt 60) { $badge = $true }
+            }
+          }
+          if (-not $badge) { throw "打包器生成的安装包图标右下角无下载角标" }
+          Write-Host "安装器图标角标 OK（主体原样 + 右下下载角标）"
           $bmp.Dispose(); $icon.Dispose()
           $p = Start-Process $builtSetup -Wait -PassThru -ArgumentList @(
             "/silent", "`"/dir=$builderDir`"")
@@ -1010,6 +1023,329 @@ jobs:
             throw "更新后卸载注册表残留"
           }
           Write-Host "增量更新全流程 OK"
+
+      - name: 块级差分、GUI 更新、旧位置定位、图标角标
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-v020"
+          $src = Join-Path $root "src"
+          $oldDir = Join-Path $root "non-default-location"
+          New-Item -ItemType Directory -Force $src | Out-Null
+          # 4 MiB 确定性大文件；后续版本只改一个块内的少量字节。
+          $big = New-Object byte[] (4 * 1024 * 1024)
+          [System.Random]::new(42).NextBytes($big)
+          [System.IO.File]::WriteAllBytes((Join-Path $src "big.bin"), $big)
+          Copy-Item C:\Windows\System32\ping.exe (Join-Path $src "app.exe")
+          Copy-Item examples\hello-app\hello.ico (Join-Path $src "app.ico")
+          Add-Type -AssemblyName System.Drawing
+          function Write-Config([string]$Version, [string]$ExtraApp = "") {
+            $toml = @"
+          schema_version = 1
+          [app]
+          name = "Delta App"
+          version = "$Version"
+          publisher = "DropKit CI"
+          id = "com.example.delta-app"
+          install_dir = "DeltaApp"
+          main_exe = "app.exe"
+          icon = "app.ico"
+          $ExtraApp
+          [ui]
+          mode = "auto"
+          min_progress_ms = 1000
+          [update]
+          feed_url = "https://example.com/feed.json"
+          [[files]]
+          source = "app.exe"
+          dest = "app.exe"
+          [[files]]
+          source = "big.bin"
+          dest = "big.bin"
+          [[files]]
+          source = "hello.txt"
+          dest = "hello.txt"
+          "@
+            Set-Content -Path (Join-Path $src "installer.toml") -Value $toml -Encoding utf8
+          }
+          function Build-Setup([string]$Version, [string]$Out, [string]$ExtraApp = "") {
+            Write-Config $Version $ExtraApp
+            & target\release\dropkit.exe build --config (Join-Path $src "installer.toml") `
+              --stub target\release\dropkit-stub.exe --ui-dir ui\publish -o $Out
+            if ($LASTEXITCODE -ne 0) { throw "构建 Delta App $Version 失败" }
+          }
+          function State-Version([string]$Dir) {
+            return (Get-Content (Join-Path $Dir ".dropkit\state.json") -Raw |
+              ConvertFrom-Json).version
+          }
+          function Assert-IconBadge([string]$Exe, [string]$Kind) {
+            $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($Exe)
+            $bmp = $icon.ToBitmap()
+            try {
+              $tl = $bmp.GetPixel(2, 2)
+              if (-not ($tl.G -gt 100 -and $tl.R -lt 80)) {
+                throw "$Exe 图标主体不是软件图标（左上 R=$($tl.R) G=$($tl.G) B=$($tl.B)）"
+              }
+              $found = $false
+              for ($y = [int]($bmp.Height * 0.55); $y -lt $bmp.Height; $y++) {
+                for ($x = [int]($bmp.Width * 0.55); $x -lt $bmp.Width; $x++) {
+                  $px = $bmp.GetPixel($x, $y)
+                  # 线性角标的 Azure 点缀（安装=箭杆，卸载=桶提手）
+                  if ($px.B -gt 140 -and $px.R -lt 130 -and $px.G -gt 60) { $found = $true }
+                }
+              }
+              if (-not $found) { throw "$Exe 图标右下角无 $Kind 角标" }
+              Write-Host "图标角标 OK: $Exe ($Kind)"
+            } finally { $bmp.Dispose(); $icon.Dispose() }
+          }
+
+          # 旧版装到非默认目录
+          Set-Content (Join-Path $src "hello.txt") "v1"
+          $setup1 = Join-Path $root "DeltaSetup1.exe"
+          Build-Setup "1.0.0" $setup1
+          Assert-IconBadge $setup1 "install"
+          $p = Start-Process $setup1 -Wait -PassThru -ArgumentList @(
+            "/silent", "`"/dir=$oldDir`"")
+          if ($p.ExitCode -ne 0) { throw "旧版静默安装失败，退出码 $($p.ExitCode)" }
+          Assert-IconBadge (Join-Path $oldDir "uninstall.exe") "uninstall"
+
+          # 新版静默无 /dir：自动定位旧目录覆盖升级；降级仍拦截
+          Set-Content (Join-Path $src "hello.txt") "v2"
+          $setup2 = Join-Path $root "DeltaSetup2.exe"
+          Build-Setup "2.0.0" $setup2
+          $p = Start-Process $setup2 -Wait -PassThru -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 0) { throw "静默覆盖升级失败，退出码 $($p.ExitCode)" }
+          if ((State-Version $oldDir) -ne "2.0.0") {
+            throw "静默升级未沿用旧目录，旧目录版本 $(State-Version $oldDir)"
+          }
+          Write-Host "自动定位旧目录（静默）OK: $oldDir -> 2.0.0"
+          $p = Start-Process $setup1 -Wait -PassThru -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 6) { throw "降级应退出码 6，实际 $($p.ExitCode)" }
+          Write-Host "降级拦截 OK（退出码 6）"
+
+          # GUI 双前端：目录页默认填旧位置并完成升级
+          Set-Content (Join-Path $src "hello.txt") "v3"
+          $setup3 = Join-Path $root "DeltaSetup3.exe"
+          Build-Setup "3.0.0" $setup3
+          & .github\scripts\gui-test.ps1 -SetupExe $setup3 -InstallDir $oldDir `
+            -Mode existing-winui -ScreenshotDir $env:SCREENSHOT_DIR `
+            -ShotPrefix "v020-" -CustomFlow none
+          if ((State-Version $oldDir) -ne "3.0.0") { throw "WinUI 升级后版本不对" }
+          Set-Content (Join-Path $src "hello.txt") "v4"
+          $setup4 = Join-Path $root "DeltaSetup4.exe"
+          Build-Setup "4.0.0" $setup4
+          & .github\scripts\gui-test.ps1 -SetupExe $setup4 -InstallDir $oldDir `
+            -Mode existing-fallback -ScreenshotDir $env:SCREENSHOT_DIR `
+            -ShotPrefix "v020-" -CustomFlow none
+          if ((State-Version $oldDir) -ne "4.0.0") { throw "回退向导升级后版本不对" }
+
+          # 块级差分 + GUI 更新（WinUI）：4 MiB 只改一块内 16 字节
+          $big[100000] = $big[100000] -bxor 0xFF
+          [System.IO.File]::WriteAllBytes((Join-Path $src "big.bin"), $big)
+          Set-Content (Join-Path $src "hello.txt") "v5"
+          Write-Config "5.0.0"
+          $feedDir = Join-Path $root "feed5"
+          New-Item -ItemType Directory -Force $feedDir | Out-Null
+          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+            --base-url files --notes-url "https://example.com/notes" `
+            --copy-to (Join-Path $feedDir "files") `
+            -o (Join-Path $feedDir "feed.json")
+          if ($LASTEXITCODE -ne 0) { throw "生成 feed 失败" }
+          $feed5 = Join-Path $feedDir "feed.json"
+          & .github\scripts\gui-test.ps1 -SetupExe $setup4 -InstallDir $oldDir `
+            -Mode update-winui -ScreenshotDir $env:SCREENSHOT_DIR `
+            -ShotPrefix "v020-" -CustomFlow none `
+            -ExtraArgs @("/update", "/feed=$feed5", "/dir=$oldDir")
+          if ((State-Version $oldDir) -ne "5.0.0") { throw "GUI 更新后版本不对" }
+          $guiLog = Get-Content (Join-Path $env:SCREENSHOT_DIR "gui-update-winui.log") -Raw
+          if ($guiLog -notmatch "update download total: (\d+) bytes") {
+            throw "GUI 更新日志无下载字节数"
+          }
+          $downloaded = [int64]$Matches[1]
+          Write-Host "块级差分下载: $downloaded bytes（big.bin 4194304 bytes）"
+          if ($downloaded -ge 300000) {
+            throw "块级差分下载过多: $downloaded bytes，应远小于 4 MiB"
+          }
+          $installedHash = (Get-FileHash (Join-Path $oldDir "big.bin")).Hash
+          $sourceHash = (Get-FileHash (Join-Path $src "big.bin")).Hash
+          if ($installedHash -ne $sourceHash) { throw "差分更新后 big.bin 内容不一致" }
+
+          # 主程序运行中：回退向导点更新先提示关闭，关掉后更新成功
+          $big[2000000] = $big[2000000] -bxor 0xFF
+          [System.IO.File]::WriteAllBytes((Join-Path $src "big.bin"), $big)
+          Set-Content (Join-Path $src "hello.txt") "v6"
+          Write-Config "6.0.0"
+          $feedDir6 = Join-Path $root "feed6"
+          New-Item -ItemType Directory -Force $feedDir6 | Out-Null
+          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+            --base-url files --copy-to (Join-Path $feedDir6 "files") `
+            -o (Join-Path $feedDir6 "feed.json")
+          if ($LASTEXITCODE -ne 0) { throw "生成 feed6 失败" }
+          $feed6 = Join-Path $feedDir6 "feed.json"
+          $running = Start-Process (Join-Path $oldDir "app.exe") -PassThru `
+            -ArgumentList @("-t", "127.0.0.1") -WindowStyle Hidden
+          try {
+            & .github\scripts\gui-test.ps1 -SetupExe $setup4 -InstallDir $oldDir `
+              -Mode update-fallback -ScreenshotDir $env:SCREENSHOT_DIR `
+              -ShotPrefix "v020-" -CustomFlow none -RunningProcessName "app" `
+              -ExtraArgs @("/update", "/feed=$feed6", "/dir=$oldDir")
+          } finally {
+            if (-not $running.HasExited) { $running.Kill() }
+          }
+          if ((State-Version $oldDir) -ne "6.0.0") { throw "运行中提示后更新版本不对" }
+
+          # 旧 feed 兼容：剥掉 chunks 后整文件更新仍成功
+          Set-Content (Join-Path $src "hello.txt") "v7"
+          Write-Config "7.0.0"
+          $feedDir7 = Join-Path $root "feed7"
+          New-Item -ItemType Directory -Force $feedDir7 | Out-Null
+          & target\release\dropkit.exe feed --config (Join-Path $src "installer.toml") `
+            --base-url files --copy-to (Join-Path $feedDir7 "files") `
+            -o (Join-Path $feedDir7 "feed.json")
+          $feed7 = Join-Path $feedDir7 "feed.json"
+          $feedObj = Get-Content $feed7 -Raw | ConvertFrom-Json
+          foreach ($file in $feedObj.releases[0].files) {
+            $file.PSObject.Properties.Remove("chunks")
+          }
+          $feedObj | ConvertTo-Json -Depth 8 | Set-Content $feed7 -Encoding utf8
+          $log7 = Join-Path $root "update7.log"
+          $p = Start-Process $setup4 -Wait -PassThru -ArgumentList @(
+            "/update", "/silent", "`"/feed=$feed7`"", "`"/dir=$oldDir`"",
+            "`"/log=$log7`"")
+          if ($p.ExitCode -ne 0) { throw "旧 feed 整文件更新失败，退出码 $($p.ExitCode)" }
+          if ((State-Version $oldDir) -ne "7.0.0") { throw "旧 feed 更新后版本不对" }
+          $log7Text = Get-Content $log7 -Raw
+          if ($log7Text -notmatch "update download total: (\d+) bytes") {
+            throw "旧 feed 更新日志无下载字节数"
+          }
+          Write-Host "旧 feed 整文件下载: $($Matches[1]) bytes"
+          if ([int64]$Matches[1] -lt 4194304) {
+            throw "旧 feed 应整文件下载，实际 $($Matches[1]) bytes"
+          }
+
+          # 自定义图标覆盖默认合成：紫色图标无角标
+          $purple = New-Object System.Drawing.Bitmap(256, 256)
+          $gfx = [System.Drawing.Graphics]::FromImage($purple)
+          try {
+            $gfx.Clear([System.Drawing.Color]::FromArgb(255, 128, 0, 200))
+          } finally { $gfx.Dispose() }
+          $purple.Save((Join-Path $src "custom.png"),
+            [System.Drawing.Imaging.ImageFormat]::Png)
+          $purple.Dispose()
+          $setupCustom = Join-Path $root "DeltaSetupCustom.exe"
+          Build-Setup "7.0.0" $setupCustom `
+            "installer_icon = `"custom.png`"`nuninstaller_icon = `"custom.png`""
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupCustom)
+          $bmp = $icon.ToBitmap()
+          try {
+            $tl = $bmp.GetPixel(2, 2)
+            $br = $bmp.GetPixel($bmp.Width - 3, $bmp.Height - 3)
+            if (-not ($tl.B -gt 140 -and $tl.R -gt 80 -and $tl.G -lt 80)) {
+              throw "自定义安装器图标未生效（左上 R=$($tl.R) G=$($tl.G) B=$($tl.B)）"
+            }
+            if (-not ($br.B -gt 140 -and $br.G -lt 80)) {
+              throw "自定义安装器图标被加了角标（右下 R=$($br.R) G=$($br.G) B=$($br.B)）"
+            }
+            Write-Host "自定义图标 OK（原样使用、无角标）"
+          } finally { $bmp.Dispose(); $icon.Dispose() }
+
+          # 清理：卸载 Delta App
+          $p = Start-Process (Join-Path $oldDir "uninstall.exe") -Wait -PassThru `
+            -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 0) { throw "Delta App 卸载失败，退出码 $($p.ExitCode)" }
+
+      - name: 打包器保配置往返断言
+        run: |
+          $harness = Join-Path $env:RUNNER_TEMP "preserve-test"
+          New-Item -ItemType Directory -Force $harness | Out-Null
+          dotnet new console --force -o $harness | Out-Null
+          Copy-Item ui\DropKit.Builder\ConfigPreserve.cs $harness\
+          $program = @'
+          using System;
+          using DropKit.Builder;
+          var original = """
+          schema_version = 1
+          [app]
+          name = "Old"
+          version = "1.0.0"
+          publisher = "P"
+          id = "com.example.old"
+          install_dir = "Old"
+          [ui]
+          mode = "auto"
+          min_progress_ms = 4000
+          [[ui.pages]]
+          id = "options"
+          kind = "checkbox"
+          title = "安装选项"
+          [[ui.pages.options]]
+          id = "docs"
+          label = "说明文档"
+          component = "docs"
+          [extensions]
+          telemetry = false
+          [strings.en]
+          welcome_title = "Welcome"
+          [signing]
+          thumbprint = "ABC"
+          [[components]]
+          id = "custom-thing"
+          title = "自定义组件"
+          [[files]]
+          source = "a.exe"
+          dest = "a.exe"
+          custom_key = "keep-me"
+          """;
+          var generated = """
+          schema_version = 1
+          [app]
+          name = "New"
+          version = "2.0.0"
+          publisher = "P"
+          id = "com.example.old"
+          install_dir = "Old"
+          [ui]
+          mode = "auto"
+          [[files]]
+          source = "a.exe"
+          dest = "a.exe"
+          """;
+          var merged = ConfigPreserve.Merge(generated, original);
+          Console.WriteLine(merged);
+          string[] mustKeep =
+          {
+              "[[ui.pages]]", "[[ui.pages.options]]", "label = \"说明文档\"",
+              "[extensions]", "telemetry = false", "[strings.en]",
+              "[signing]", "min_progress_ms = 4000",
+              "id = \"custom-thing\"", "custom_key = \"keep-me\"",
+          };
+          foreach (var text in mustKeep)
+          {
+              if (!merged.Contains(text))
+              {
+                  Console.Error.WriteLine($"往返保存丢失: {text}");
+                  return 1;
+              }
+          }
+          if (!merged.Contains("name = \"New\"") || merged.Contains("name = \"Old\""))
+          {
+              Console.Error.WriteLine("建模字段未以新值为准");
+              return 1;
+          }
+          // 二次往返不膨胀、不丢失
+          var again = ConfigPreserve.Merge(generated, merged);
+          if (!again.Contains("[[ui.pages]]"))
+          {
+              Console.Error.WriteLine("二次往返丢失自定义页");
+              return 1;
+          }
+          Console.WriteLine("打包器保配置往返 OK");
+          return 0;
+          '@
+          Set-Content (Join-Path $harness "Program.cs") $program -Encoding utf8
+          Push-Location $harness
+          try {
+            dotnet run
+            if ($LASTEXITCODE -ne 0) { throw "保配置往返断言失败" }
+          } finally { Pop-Location }
 
       - name: 依赖检测与补装（已有组合、缺失 prompt/warn、本地源补装、坏哈希不运行）
         run: |

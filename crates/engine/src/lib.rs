@@ -13,6 +13,7 @@ pub mod dependencies;
 pub mod error;
 pub mod fetch;
 pub mod hooks;
+pub mod icon;
 pub mod install;
 pub mod journal;
 pub mod package;
@@ -38,8 +39,9 @@ pub use dependencies::{
 pub use error::{Error, ExitCode, Result};
 pub use hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
 pub use install::{
-    install, install_with_hooks, install_with_progress, resolve_install_dir, uninstall,
-    uninstall_with_hooks, uninstall_with_progress, InstallOptions, Progress,
+    default_install_dir, detect_existing_install, install, install_with_hooks,
+    install_with_progress, resolve_install_dir, uninstall, uninstall_with_hooks,
+    uninstall_with_progress, ExistingInstall, InstallOptions, Progress,
 };
 pub use journal::InstalledState;
 pub use package::{
@@ -51,6 +53,7 @@ pub use pe_icon::{parse_ico, replace_pe_icon};
 pub use platform::{default_platform, Platform, UninstallInfo};
 pub use signing::{authenticode_table, NoopSigner, Signer, SigntoolSigner};
 pub use update::{
-    apply_update, check_update, feed_for_release, FeedFile, FeedRelease, UpdateCheck, UpdateFeed,
-    UpdateOutcome,
+    apply_update, apply_update_with_progress, check_update, check_update_with_timeout,
+    feed_for_release, feed_for_release_with_data, main_process_running, FeedChunk, FeedFile,
+    FeedRelease, UpdateCheck, UpdateFeed, UpdateOutcome, UPDATE_CHUNK_SIZE,
 };

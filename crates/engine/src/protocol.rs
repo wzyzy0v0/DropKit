@@ -18,13 +18,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// theirs in `hello`, the coordinator answers with the intersection in
 /// `init`; unknown capabilities are ignored on both sides so newer and
 /// older front ends/workers can be mixed without breaking.
-pub const KNOWN_CAPABILITIES: [&str; 6] = [
+pub const KNOWN_CAPABILITIES: [&str; 7] = [
     "components",
     "license",
     "shortcuts",
     "progress",
     "log",
     "custom-pages",
+    "update",
 ];
 
 /// Intersection of two capability lists, in [`KNOWN_CAPABILITIES`]
@@ -93,6 +94,14 @@ pub enum Inbound {
         #[serde(default)]
         keep_user_data: bool,
     },
+    /// Front end -> coordinator (update page confirmed) and
+    /// coordinator -> worker (dir/feed filled in authoritatively).
+    Update {
+        #[serde(default)]
+        dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feed: Option<String>,
+    },
     Cancel,
     /// A message type this version does not know. Ignored by receivers
     /// (forward compatibility), never sent by this implementation.
@@ -117,6 +126,30 @@ pub struct InitApp {
     /// the coordinator, which owns the temp directory.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon_path: String,
+    /// High-resolution display PNG of the application icon
+    /// (largest frame, no badge) for the wizard header. Rendering
+    /// the `.ico` directly let decoders pick a small frame and
+    /// scale it up (blurry welcome icon). Empty from older
+    /// coordinators; front ends fall back to `icon_path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_display_path: String,
+}
+
+/// Update offer carried in `init` when mode is `"update"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InitUpdate {
+    /// Version currently installed.
+    pub installed_version: String,
+    /// Newest version in the feed; equal to `installed_version`
+    /// when already up to date.
+    pub new_version: String,
+    /// Release-notes page, when the feed provides one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes_url: String,
+    /// The app's main process is running; the wizard prompts the
+    /// user to close it before updating.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub running_app: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -216,6 +249,15 @@ pub enum Outbound {
         /// uninstall, and unknown values are treated as install.
         #[serde(default, skip_serializing_if = "is_install_mode")]
         mode: String,
+        /// Version of an existing install found on this machine
+        /// (install mode): the wizard shows it and `default_dir`
+        /// already points at the existing install directory.
+        /// Empty when nothing is installed.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        existing_version: String,
+        /// Update offer (mode `"update"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update: Option<InitUpdate>,
     },
     Progress {
         percent: u8,
@@ -249,8 +291,10 @@ impl Inbound {
         let value: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| Error::InvalidArgs(format!("bad protocol message: {e}")))?;
         match value.get("type").and_then(|t| t.as_str()) {
-            Some("hello" | "install" | "uninstall" | "cancel") => serde_json::from_value(value)
-                .map_err(|e| Error::InvalidArgs(format!("bad protocol message: {e}"))),
+            Some("hello" | "install" | "uninstall" | "update" | "cancel") => {
+                serde_json::from_value(value)
+                    .map_err(|e| Error::InvalidArgs(format!("bad protocol message: {e}")))
+            }
             Some(_) => Ok(Inbound::Unknown),
             None => Err(Error::InvalidArgs(
                 "protocol message without a type field".into(),
@@ -349,6 +393,7 @@ pub fn init_message_with_capabilities(
             publisher: spec.app.publisher.clone(),
             main_exe: spec.app.main_exe.clone().unwrap_or_default(),
             icon_path: String::new(),
+            icon_display_path: String::new(),
         },
         license_text: manifest.license_text.clone().unwrap_or_default(),
         components: {
@@ -419,7 +464,54 @@ pub fn init_message_with_capabilities(
             .collect(),
         min_progress_ms: spec.ui.min_progress_ms,
         mode: "install".into(),
+        existing_version: String::new(),
+        update: None,
     }
+}
+
+/// Like [`init_message_with_capabilities`], with an existing
+/// install located on this machine: `default_dir` is the existing
+/// install directory and the wizard shows the installed version.
+pub fn install_init_message(
+    manifest: &Manifest,
+    default_dir: &Path,
+    capabilities: &[String],
+    existing_version: Option<&str>,
+) -> Outbound {
+    let mut init = init_message_with_capabilities(manifest, default_dir, capabilities);
+    if let Outbound::Init {
+        existing_version: field,
+        ..
+    } = &mut init
+    {
+        *field = existing_version.unwrap_or_default().to_string();
+    }
+    init
+}
+
+/// Build the `init` message for the update wizard: confirm ->
+/// progress -> done, like uninstall. App identity comes from the
+/// installed state; the offer from the feed check.
+pub fn update_init_message(
+    manifest: &Manifest,
+    state: &crate::journal::InstalledState,
+    install_dir: &Path,
+    capabilities: &[String],
+    update: InitUpdate,
+) -> Outbound {
+    let mut init = uninstall_init_message(manifest, state, install_dir, capabilities);
+    if let Outbound::Init {
+        mode,
+        update: field,
+        app,
+        ..
+    } = &mut init
+    {
+        *mode = "update".into();
+        app.main_exe = manifest.spec.app.main_exe.clone().unwrap_or_default();
+        *field = Some(update);
+    }
+    init
 }
 
 /// Build the `init` message for the uninstall wizard: app identity
@@ -449,6 +541,7 @@ pub fn uninstall_init_message(
             publisher: state.publisher.clone(),
             main_exe: String::new(),
             icon_path: String::new(),
+            icon_display_path: String::new(),
         },
         license_text: String::new(),
         components: Vec::new(),
@@ -458,6 +551,8 @@ pub fn uninstall_init_message(
         custom_pages: Vec::new(),
         min_progress_ms: spec.ui.min_progress_ms,
         mode: "uninstall".into(),
+        existing_version: String::new(),
+        update: None,
     }
 }
 
@@ -468,6 +563,13 @@ pub fn uninstall_init_message(
 pub fn set_init_icon_path(init: &mut Outbound, icon_path: &Path) {
     if let Outbound::Init { app, .. } = init {
         app.icon_path = icon_path.to_string_lossy().into_owned();
+    }
+}
+
+/// Fill in `app.icon_display_path` (high-resolution header PNG).
+pub fn set_init_icon_display_path(init: &mut Outbound, icon_path: &Path) {
+    if let Outbound::Init { app, .. } = init {
+        app.icon_display_path = icon_path.to_string_lossy().into_owned();
     }
 }
 
@@ -647,6 +749,7 @@ welcome_title = "欢迎"
             frontend: None,
             license_text: Some("license body".into()),
             icon: None,
+            uninstaller_stub: None,
         };
         let init = init_message(&manifest, Path::new(r"C:\Program Files\Hello"));
         let line = init.to_json_line();
@@ -664,7 +767,11 @@ welcome_title = "欢迎"
                 custom_pages,
                 min_progress_ms,
                 mode,
+                existing_version,
+                update,
             } => {
+                assert!(existing_version.is_empty());
+                assert!(update.is_none());
                 assert!(custom_pages.is_empty());
                 assert!(is_install_mode(&mode), "mode={mode:?}");
                 assert_eq!(min_progress_ms, crate::config::DEFAULT_MIN_PROGRESS_MS);

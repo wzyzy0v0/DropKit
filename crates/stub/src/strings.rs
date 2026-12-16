@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 /// All wizard string keys, in protocol order.
-pub const KEYS: [&str; 22] = [
+pub const KEYS: [&str; 31] = [
     "welcome_title",
     "welcome_body",
     "license_title",
@@ -30,11 +30,20 @@ pub const KEYS: [&str; 22] = [
     "uninstall_done_title",
     "uninstall_done_body",
     "uninstall_failed_title",
+    "update_title",
+    "update_body",
+    "update",
+    "updating_title",
+    "update_done_title",
+    "update_done_body",
+    "update_failed_title",
+    "update_notes",
+    "existing_version",
 ];
 
 fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
     // `{app}` / `{version}` placeholders are substituted by the wizard.
-    let pairs: [(&str, &str); 22] = if lang.starts_with("zh") {
+    let pairs: [(&str, &str); 31] = if lang.starts_with("zh") {
         [
             ("welcome_title", "欢迎安装 {app}"),
             (
@@ -64,6 +73,21 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
             ("uninstall_done_title", "卸载完成"),
             ("uninstall_done_body", "{app} {version} 已卸载。"),
             ("uninstall_failed_title", "卸载未完成"),
+            ("update_title", "更新 {app}"),
+            (
+                "update_body",
+                "已安装 {version}，新版本 {new_version} 可用。更新只下载改动的文件。",
+            ),
+            ("update", "立即更新"),
+            ("updating_title", "正在更新"),
+            ("update_done_title", "更新完成"),
+            ("update_done_body", "{app} 已更新到 {new_version}。"),
+            ("update_failed_title", "更新未完成"),
+            ("update_notes", "查看更新说明"),
+            (
+                "existing_version",
+                "已安装 {existing_version}，将升级到 {version}。",
+            ),
         ]
     } else {
         [
@@ -98,6 +122,21 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
                 "{app} {version} has been uninstalled.",
             ),
             ("uninstall_failed_title", "Uninstall did not finish"),
+            ("update_title", "Update {app}"),
+            (
+                "update_body",
+                "{version} is installed; {new_version} is available. Only changed files are downloaded.",
+            ),
+            ("update", "Update now"),
+            ("updating_title", "Updating"),
+            ("update_done_title", "Update Complete"),
+            ("update_done_body", "{app} has been updated to {new_version}."),
+            ("update_failed_title", "Update did not finish"),
+            ("update_notes", "View release notes"),
+            (
+                "existing_version",
+                "{existing_version} is installed; it will be upgraded to {version}.",
+            ),
         ]
     };
     pairs.into_iter().map(|(k, v)| (k, v.to_string())).collect()
@@ -130,6 +169,14 @@ pub fn resolve(
         }
     }
     out
+}
+
+/// Substitute `{new_version}` / `{existing_version}` placeholders
+/// (update and existing-install strings).
+pub fn fill_versions(template: &str, new_version: &str, existing_version: &str) -> String {
+    template
+        .replace("{new_version}", new_version)
+        .replace("{existing_version}", existing_version)
 }
 
 /// Substitute `{app}`, `{version}` and `{dir}` placeholders.

@@ -16,12 +16,16 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{
     SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     HKEY_USERS, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_ProgramFiles, FOLDERID_PublicDesktop, IShellLinkW,
     IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT,
@@ -361,6 +365,13 @@ impl Platform for WindowsPlatform {
 
     fn delete_autostart(&self, name: &str) -> Result<()> {
         self.delete_registry_value(r"Software\Microsoft\Windows\CurrentVersion\Run", name)
+    }
+
+    fn registered_install_location(&self, app_id: &str) -> Option<PathBuf> {
+        let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}");
+        reg_string_read(HKEY_LOCAL_MACHINE, &key, "InstallLocation")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
     }
 
     fn register_uninstall(&self, info: &UninstallInfo) -> Result<String> {
@@ -1259,4 +1270,81 @@ fn probe_dependency(platform: &WindowsPlatform, dep: &Dependency) -> DependencyS
             DependencyStatus::Satisfied
         }
     }
+}
+
+/// Is a process running whose image is the app's main executable
+/// (or, without `main_exe`, any executable under the install
+/// directory except the uninstaller)? Used by the GUI update
+/// wizard to prompt the user to close the app before updating.
+/// Processes that cannot be queried (other users, protected) are
+/// skipped, never treated as running.
+pub fn process_running_from(install_dir: &Path, main_exe: Option<&str>) -> bool {
+    let dir = install_dir
+        .canonicalize()
+        .unwrap_or_else(|_| install_dir.to_path_buf());
+    let dir_text = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let main_text = main_exe.filter(|m| !m.trim().is_empty()).map(|m| {
+        dir.join(m.replace('/', "\\"))
+            .to_string_lossy()
+            .to_lowercase()
+    });
+    let mut pids = vec![0u32; 4096];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok.is_err() {
+        return false;
+    }
+    let count = (needed as usize / std::mem::size_of::<u32>()).min(pids.len());
+    let own = unsafe { GetCurrentProcessId() };
+    for &pid in &pids[..count] {
+        if pid == 0 || pid == own {
+            continue;
+        }
+        let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => handle,
+            Err(_) => continue,
+        };
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let queried = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if queried.is_err() {
+            continue;
+        }
+        let image = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        // canonicalize() yields \\?\ paths; process images do not.
+        let image = image.strip_prefix(r"\\?\").unwrap_or(&image).to_string();
+        let dir_plain = dir_text.strip_prefix(r"\\?\").unwrap_or(&dir_text);
+        match &main_text {
+            Some(main) => {
+                let main_plain = main.strip_prefix(r"\\?\").unwrap_or(main);
+                if image == main_plain {
+                    return true;
+                }
+            }
+            None => {
+                if image.starts_with(&format!("{dir_plain}\\"))
+                    && !image.ends_with(r"\uninstall.exe")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

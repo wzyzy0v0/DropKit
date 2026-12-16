@@ -25,6 +25,7 @@ public static class FrontendCapabilities
     public const string Components = "components";
     public const string Shortcuts = "shortcuts";
     public const string CustomPages = "custom-pages";
+    public const string Update = "update";
 
     public static IReadOnlyList<string> All { get; } = new[]
     {
@@ -32,6 +33,7 @@ public static class FrontendCapabilities
         Components,
         Shortcuts,
         CustomPages,
+        Update,
     };
 }
 
@@ -51,6 +53,22 @@ public sealed class AppInfo
     /// （配置 [app] icon），窗口/任务栏图标与头部图用。可选字段，
     /// 旧协调进程或无图标包为空字符串。</summary>
     public string IconPath { get; init; } = "";
+
+    /// <summary>init.app.icon_display_path：高清显示图（最大帧 PNG，
+    /// 无角标），头部大图标用。直接渲染 .ico 会被解码器挑小帧放大
+    /// 而模糊；旧协调进程不下发时为空，回退 IconPath。</summary>
+    public string IconDisplayPath { get; init; } = "";
+}
+
+/// <summary>init.update：更新模式的更新信息。</summary>
+public sealed class UpdateInfo
+{
+    public string InstalledVersion { get; init; } = "";
+    public string NewVersion { get; init; } = "";
+    public string NotesUrl { get; init; } = "";
+    public bool RunningApp { get; init; }
+    public bool UpToDate => NewVersion.Length == 0 ||
+        string.Equals(NewVersion, InstalledVersion, StringComparison.Ordinal);
 }
 
 /// <summary>init.components[]：一个可勾选组件。</summary>
@@ -128,6 +146,16 @@ public sealed class InitData
     public bool IsUninstall =>
         string.Equals(Mode, "uninstall", StringComparison.OrdinalIgnoreCase);
 
+    public bool IsUpdate =>
+        string.Equals(Mode, "update", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>init.existing_version：本机已装版本（安装模式），
+    /// 空表示未装；DefaultDir 已指向旧安装目录。</summary>
+    public string ExistingVersion { get; init; } = "";
+
+    /// <summary>init.update：更新模式信息，其余模式为 null。</summary>
+    public UpdateInfo? Update { get; init; }
+
     /// <summary>init.capabilities 原样保留（去重、保序，含不认识的名字）。
     /// 是否可用看 <see cref="HasNegotiatedCapability"/>，不认识的名字自然不在交集里。</summary>
     public IReadOnlyList<string> Capabilities { get; init; } = Array.Empty<string>();
@@ -186,6 +214,7 @@ public sealed class InitData
                 Publisher = GetString(appEl, "publisher"),
                 MainExe = GetString(appEl, "main_exe"),
                 IconPath = GetString(appEl, "icon_path"),
+                IconDisplayPath = GetString(appEl, "icon_display_path"),
             };
         }
 
@@ -240,10 +269,28 @@ public sealed class InitData
                     ? Math.Clamp(minMs, 0, 30_000)
                     : 3500,
             Mode = GetString(root, "mode") is { Length: > 0 } mode ? mode : "install",
+            ExistingVersion = GetString(root, "existing_version"),
+            Update = ParseUpdate(root),
             Strings = strings,
             Capabilities = capabilities,
             CapabilitiesDeclared = capabilitiesDeclared,
             CustomPages = ParseCustomPages(root),
+        };
+    }
+
+    private static UpdateInfo? ParseUpdate(JsonElement root)
+    {
+        if (!root.TryGetProperty("update", out var el) ||
+            el.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        return new UpdateInfo
+        {
+            InstalledVersion = GetString(el, "installed_version"),
+            NewVersion = GetString(el, "new_version"),
+            NotesUrl = GetString(el, "notes_url"),
+            RunningApp = GetBool(el, "running_app"),
         };
     }
 

@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use engine::config::{ShortcutLocation, UiMode};
 use engine::protocol::{
-    coordinator_capabilities, init_message_with_capabilities, negotiate_capabilities, pipe_name,
-    random_hex, set_init_icon_path, uninstall_init_message, Inbound, Outbound,
+    coordinator_capabilities, install_init_message, negotiate_capabilities, pipe_name, random_hex,
+    set_init_icon_display_path, set_init_icon_path, uninstall_init_message, update_init_message,
+    Inbound, InitUpdate, Outbound,
 };
 use engine::{resolve_install_dir, ExitCode, InstalledState, InstallerArgs, Package, Platform};
 use windows::Win32::Foundation::HANDLE;
@@ -62,16 +63,32 @@ impl Logger {
 /// Which wizard the coordinator shows. Uninstall carries the
 /// installed state read from the install directory.
 pub enum GuiMode {
-    Install,
+    Install {
+        /// Version of an existing install located on this machine;
+        /// `default_dir` already points at its directory.
+        existing_version: Option<String>,
+    },
     Uninstall {
         dir: std::path::PathBuf,
         state: InstalledState,
+    },
+    Update {
+        dir: std::path::PathBuf,
+        state: InstalledState,
+        feed: Option<String>,
+        update: InitUpdate,
     },
 }
 
 impl GuiMode {
     fn is_uninstall(&self) -> bool {
         matches!(self, GuiMode::Uninstall { .. })
+    }
+    fn is_update(&self) -> bool {
+        matches!(self, GuiMode::Update { .. })
+    }
+    fn is_install(&self) -> bool {
+        matches!(self, GuiMode::Install { .. })
     }
 }
 
@@ -96,8 +113,8 @@ pub fn run_gui(
 
     let spec = package.manifest.spec.clone();
     let default_dir = match &mode {
-        GuiMode::Uninstall { dir, .. } => dir.clone(),
-        GuiMode::Install => resolve_install_dir(&spec, platform, args.dir.as_deref()),
+        GuiMode::Uninstall { dir, .. } | GuiMode::Update { dir, .. } => dir.clone(),
+        GuiMode::Install { .. } => resolve_install_dir(&spec, platform, args.dir.as_deref()),
     };
     let force_fallback = std::env::var("DROPKIT_FORCE_FALLBACK")
         .map(|v| v == "1")
@@ -203,6 +220,7 @@ fn run_winui(
     // Application icon for the front-end window/taskbar; extracted
     // next to the front end and handed over in init.app.icon_path.
     let icon_path = package.extract_icon(&temp_root).ok().flatten();
+    let icon_display_path = package.extract_display_icon(&temp_root).ok().flatten();
 
     let frontend_pipe = pipe_name(&suffix, false);
     let mut conn = match PipeConn::create_server(&frontend_pipe) {
@@ -271,13 +289,22 @@ fn run_winui(
         GuiMode::Uninstall { dir, state } => {
             uninstall_init_message(&package.manifest, state, dir, &capabilities)
         }
-        GuiMode::Install => {
-            init_message_with_capabilities(&package.manifest, default_dir, &capabilities)
-        }
+        GuiMode::Update {
+            dir, state, update, ..
+        } => update_init_message(&package.manifest, state, dir, &capabilities, update.clone()),
+        GuiMode::Install { existing_version } => install_init_message(
+            &package.manifest,
+            default_dir,
+            &capabilities,
+            existing_version.as_deref(),
+        ),
     };
     apply_component_preselection(&mut init, args);
     if let Some(icon_path) = &icon_path {
         set_init_icon_path(&mut init, icon_path);
+    }
+    if let Some(icon_display_path) = &icon_display_path {
+        set_init_icon_display_path(&mut init, icon_display_path);
     }
     if conn.write_line(&init.to_json_line()).is_err() {
         let _ = child.kill();
@@ -292,7 +319,7 @@ fn run_winui(
     let command = loop {
         match conn.read_line(None, Some(child_handle(&child))) {
             Ok(Some(line)) => match Inbound::from_json_line(&line) {
-                Ok(Inbound::Install { mut options }) if !mode.is_uninstall() => {
+                Ok(Inbound::Install { mut options }) if mode.is_install() => {
                     options.allow_downgrade = args.allow_downgrade;
                     break Some(Inbound::Install { options });
                 }
@@ -300,6 +327,16 @@ fn run_winui(
                     break Some(Inbound::Uninstall {
                         dir: default_dir.to_string_lossy().into_owned(),
                         keep_user_data,
+                    });
+                }
+                Ok(Inbound::Update { .. }) if mode.is_update() => {
+                    let feed = match mode {
+                        GuiMode::Update { feed, .. } => feed.clone(),
+                        _ => None,
+                    };
+                    break Some(Inbound::Update {
+                        dir: default_dir.to_string_lossy().into_owned(),
+                        feed,
                     });
                 }
                 Ok(Inbound::Cancel) => break None,
@@ -355,10 +392,20 @@ fn run_fallback(
         GuiMode::Uninstall { dir, state } => {
             uninstall_init_message(&package.manifest, state, dir, &coordinator_capabilities())
         }
-        GuiMode::Install => init_message_with_capabilities(
+        GuiMode::Update {
+            dir, state, update, ..
+        } => update_init_message(
+            &package.manifest,
+            state,
+            dir,
+            &coordinator_capabilities(),
+            update.clone(),
+        ),
+        GuiMode::Install { existing_version } => install_init_message(
             &package.manifest,
             default_dir,
             &coordinator_capabilities(),
+            existing_version.as_deref(),
         ),
     };
     let spec = package.manifest.spec.clone();
@@ -375,7 +422,7 @@ fn run_fallback(
             license_text.clone(),
             *install_size_bytes,
             // Custom pages only in the install wizard.
-            if mode.is_uninstall() {
+            if !mode.is_install() {
                 Vec::new()
             } else {
                 custom_pages.clone()
@@ -388,16 +435,23 @@ fn run_fallback(
     let icon_temp = std::env::temp_dir().join("DropKit").join(random_hex(8));
     let icon_path = package.extract_icon(&icon_temp).ok().flatten();
     let (app_name, version, publisher) = match mode {
-        GuiMode::Uninstall { state, .. } => (
+        GuiMode::Uninstall { state, .. } | GuiMode::Update { state, .. } => (
             state.name.clone(),
             state.version.clone(),
             state.publisher.clone(),
         ),
-        GuiMode::Install => (
+        GuiMode::Install { .. } => (
             spec.app.name.clone(),
             spec.app.version.clone(),
             spec.app.publisher.clone(),
         ),
+    };
+    let (existing_version, update_info) = match mode {
+        GuiMode::Install { existing_version } => {
+            (existing_version.clone().unwrap_or_default(), None)
+        }
+        GuiMode::Update { update, .. } => (String::new(), Some(update.clone())),
+        GuiMode::Uninstall { .. } => (String::new(), None),
     };
     let data = WizardData {
         app_name,
@@ -421,14 +475,20 @@ fn run_fallback(
         min_progress_ms: spec.ui.min_progress_ms,
         custom_pages,
         icon_path,
-        mode: if mode.is_uninstall() {
-            WizardMode::Uninstall
-        } else {
-            WizardMode::Install
+        existing_version,
+        update: update_info,
+        mode: match mode {
+            GuiMode::Uninstall { .. } => WizardMode::Uninstall,
+            GuiMode::Update { .. } => WizardMode::Update,
+            GuiMode::Install { .. } => WizardMode::Install,
         },
     };
     let allow_downgrade = args.allow_downgrade;
     let uninstall_dir = default_dir.to_string_lossy().into_owned();
+    let update_feed = match mode {
+        GuiMode::Update { feed, .. } => feed.clone(),
+        _ => None,
+    };
     // The wizard runs the work closure on a thread, so the closure
     // captures owned data: a fresh platform handle and the log path.
     let log_path = args.log.clone();
@@ -443,6 +503,10 @@ fn run_fallback(
                 WizardRequest::Uninstall { keep_user_data } => Inbound::Uninstall {
                     dir: uninstall_dir.clone(),
                     keep_user_data,
+                },
+                WizardRequest::Update => Inbound::Update {
+                    dir: uninstall_dir.clone(),
+                    feed: update_feed.clone(),
                 },
             };
             let platform = engine::default_platform();

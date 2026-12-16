@@ -32,18 +32,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use engine::config::AnswerValue;
-use engine::protocol::{CustomPage, InitComponent, InstallRequest, Outbound};
+use engine::protocol::{CustomPage, InitComponent, InitUpdate, InstallRequest, Outbound};
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetDC, GetDeviceCaps, InvalidateRect, LineTo, MoveToEx,
-    RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HRGN,
-    LOGPIXELSY, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_INVALIDATE, TRANSPARENT,
+    BeginPaint, CreateBitmap, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject,
+    DrawFocusRect, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetDeviceCaps, InvalidateRect,
+    LineTo, MoveToEx, RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
+    HRGN, LOGPIXELSY, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -97,6 +97,7 @@ const IDC_KEEP_DATA: i32 = 1076;
 const IDC_CUSTOM_BODY: i32 = 1077;
 const IDC_CUSTOM_TEXT: i32 = 1078;
 const IDC_AGREE: i32 = 1079;
+const IDC_UPDATE_NOTES: i32 = 1080;
 /// Custom-page option rows: IDC_CUSTOM_OPTION_BASE + index
 /// (descriptions at IDC_CUSTOM_DESC_BASE + index).
 pub const IDC_CUSTOM_OPTION_BASE: i32 = 1300;
@@ -206,6 +207,11 @@ pub struct WizardData {
     pub custom_pages: Vec<CustomPage>,
     /// Extracted application icon file, when the package has one.
     pub icon_path: Option<PathBuf>,
+    /// Existing install version located on this machine (install
+    /// mode); empty when nothing is installed.
+    pub existing_version: String,
+    /// Update offer (update mode only).
+    pub update: Option<InitUpdate>,
     pub mode: WizardMode,
 }
 
@@ -213,6 +219,7 @@ pub struct WizardData {
 pub enum WizardMode {
     Install,
     Uninstall,
+    Update,
 }
 
 /// What the user confirmed in the wizard; the coordinator turns it
@@ -220,6 +227,7 @@ pub enum WizardMode {
 pub enum WizardRequest {
     Install(InstallRequest),
     Uninstall { keep_user_data: bool },
+    Update,
 }
 
 type InstallFn = Box<dyn FnOnce(WizardRequest, Sender<Outbound>) + Send>;
@@ -640,7 +648,42 @@ impl State {
         self.data.mode == WizardMode::Uninstall
     }
 
+    fn is_update(&self) -> bool {
+        self.data.mode == WizardMode::Update
+    }
+
+    fn update_up_to_date(&self) -> bool {
+        self.data
+            .update
+            .as_ref()
+            .map(|u| u.new_version == u.installed_version)
+            .unwrap_or(false)
+    }
+
+    /// Fill `{app}`/`{version}`/`{dir}` plus the update and
+    /// existing-install version placeholders.
+    fn fill_all(&self, template: &str, dir: &str) -> String {
+        let new_version = self
+            .data
+            .update
+            .as_ref()
+            .map(|u| u.new_version.as_str())
+            .unwrap_or_default();
+        crate::strings::fill_versions(
+            &self.fill(template, dir),
+            new_version,
+            &self.data.existing_version,
+        )
+    }
+
     fn step_names(&self) -> Vec<&'static str> {
+        if self.is_update() {
+            return if self.zh() {
+                vec!["确认", "更新", "完成"]
+            } else {
+                vec!["Confirm", "Update", "Finish"]
+            };
+        }
         match (self.is_uninstall(), self.zh()) {
             (true, true) => vec!["确认", "卸载", "完成"],
             (true, false) => vec!["Confirm", "Uninstall", "Finish"],
@@ -657,7 +700,7 @@ impl State {
     }
 
     fn step_count(&self) -> i32 {
-        if self.is_uninstall() {
+        if self.is_uninstall() || self.is_update() {
             3
         } else {
             6
@@ -671,7 +714,7 @@ impl State {
     /// Current step for the indicator; a successful finish marks
     /// every step complete.
     fn current_step(&self) -> usize {
-        if self.is_uninstall() {
+        if self.is_uninstall() || self.is_update() {
             match self.page {
                 Page::Welcome => 0,
                 Page::Installing => 1,
@@ -745,6 +788,7 @@ impl State {
         // main executable to launch; never on the failure page.
         let launch_visible = page == Page::Done
             && !self.is_uninstall()
+            && !self.is_update()
             && self.done_success
             && is_safe_relative(&self.data.main_exe);
         unsafe {
@@ -765,8 +809,10 @@ impl State {
         }
 
         let uninstall = self.is_uninstall();
+        let update = self.is_update();
         let title = match page {
             Page::Welcome if uninstall => self.fill(&self.s("uninstall_title"), ""),
+            Page::Welcome if update => self.fill_all(&self.s("update_title"), ""),
             Page::Welcome => self.fill(&self.s("welcome_title"), ""),
             Page::License => self.s("license_title"),
             Page::Components => self.s("components_title"),
@@ -784,14 +830,19 @@ impl State {
                 .unwrap_or_default(),
             Page::Directory => self.s("dir_title"),
             Page::Installing if uninstall => self.s("uninstalling_title"),
+            Page::Installing if update => self.s("updating_title"),
             Page::Installing => self.s("installing_title"),
             Page::Done => {
                 if self.done_success && uninstall {
                     self.s("uninstall_done_title")
+                } else if self.done_success && update {
+                    self.s("update_done_title")
                 } else if self.done_success {
                     self.s("done_title")
                 } else if uninstall {
                     self.s("uninstall_failed_title")
+                } else if update {
+                    self.s("update_failed_title")
                 } else if self.zh() {
                     "安装未完成".to_string()
                 } else {
@@ -806,6 +857,8 @@ impl State {
             (Page::Done, true) if !self.done_success && uninstall => {
                 "部分内容未能删除，详情见日志。"
             }
+            (Page::Done, true) if !self.done_success && update => "已回滚。",
+            (Page::Done, false) if !self.done_success && update => "Changes were rolled back.",
             (Page::Done, true) if !self.done_success => "已回滚。",
             (Page::Done, false) if !self.done_success && uninstall => {
                 "Some items could not be removed; see the log."
@@ -847,6 +900,8 @@ impl State {
             next,
             &match page {
                 Page::Welcome if uninstall => self.s("uninstall"),
+                Page::Welcome if update && self.update_up_to_date() => self.s("finish"),
+                Page::Welcome if update => self.s("update"),
                 Page::Directory => self.s("install"),
                 Page::Done => self.s("finish"),
                 _ => self.s("next"),
@@ -877,6 +932,44 @@ impl State {
                 self.start_work(WizardRequest::Uninstall {
                     keep_user_data: keep,
                 });
+            }
+            Page::Welcome if self.is_update() => {
+                if self.update_up_to_date() {
+                    self.close();
+                    return;
+                }
+                // Prompt to close the running app first; rechecked
+                // here so closing it and clicking again proceeds.
+                let main_exe = if self.data.main_exe.is_empty() {
+                    None
+                } else {
+                    Some(self.data.main_exe.as_str())
+                };
+                if engine::main_process_running(
+                    std::path::Path::new(&self.data.default_dir),
+                    main_exe,
+                ) {
+                    let msg = if self.zh() {
+                        format!("{} 正在运行，请先关闭它，再点击更新。", self.data.app_name)
+                    } else {
+                        format!(
+                            "{} is running. Close it, then click Update again.",
+                            self.data.app_name
+                        )
+                    };
+                    let msg_w = wide(&msg);
+                    let title_w = wide(&self.data.app_name);
+                    unsafe {
+                        MessageBoxW(
+                            self.main,
+                            PCWSTR(msg_w.as_ptr()),
+                            PCWSTR(title_w.as_ptr()),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                    return;
+                }
+                self.start_work(WizardRequest::Update);
             }
             Page::Welcome => {
                 if self.has_license() {
@@ -1260,10 +1353,12 @@ impl State {
                         }
                         let key = if self.is_uninstall() {
                             "uninstall_done_body"
+                        } else if self.is_update() {
+                            "update_done_body"
                         } else {
                             "done_body"
                         };
-                        let body = self.fill(&self.s(key), &installed_dir);
+                        let body = self.fill_all(&self.s(key), &installed_dir);
                         set_text(self.control(IDC_BODY), &body);
                         self.pending_finish = true;
                     }
@@ -1271,12 +1366,20 @@ impl State {
                         self.exit_code = exit_code;
                         self.finished = true;
                         self.done_success = false;
-                        let body = match (self.is_uninstall(), self.zh()) {
-                            (true, true) => format!("卸载失败：{message}"),
-                            (true, false) => format!("Uninstall failed: {message}"),
-                            (false, true) => format!("安装失败（已回滚）：{message}"),
-                            (false, false) => {
-                                format!("Installation failed (rolled back): {message}")
+                        let body = if self.is_update() {
+                            if self.zh() {
+                                format!("更新失败（已回滚）：{message}")
+                            } else {
+                                format!("Update failed (rolled back): {message}")
+                            }
+                        } else {
+                            match (self.is_uninstall(), self.zh()) {
+                                (true, true) => format!("卸载失败：{message}"),
+                                (true, false) => format!("Uninstall failed: {message}"),
+                                (false, true) => format!("安装失败（已回滚）：{message}"),
+                                (false, false) => {
+                                    format!("Installation failed (rolled back): {message}")
+                                }
                             }
                         };
                         set_text(self.control(IDC_BODY), &body);
@@ -1374,6 +1477,30 @@ impl State {
             let _ = KillTimer(self.main, TIMER_ID);
         }
         self.show_page(Page::Done);
+    }
+
+    fn open_update_notes(&mut self) {
+        let Some(url) = self
+            .data
+            .update
+            .as_ref()
+            .map(|u| u.notes_url.clone())
+            .filter(|u| !u.is_empty())
+        else {
+            return;
+        };
+        let url_w = wide(&url);
+        let verb_w = wide("open");
+        unsafe {
+            let _ = ShellExecuteW(
+                self.main,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(url_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 
     fn browse_for_folder(&mut self) {
@@ -1581,14 +1708,46 @@ fn create_controls(state: &mut State) {
     // all inside the card. Uninstall rows are tighter to leave room
     // for the keep-user-data checkbox under them.
     let uninstall = state.is_uninstall();
-    let welcome = state.fill(
-        &state.s(if uninstall {
-            "uninstall_body"
+    let update = state.is_update();
+    let mut welcome = if update {
+        if state.update_up_to_date() {
+            if state.zh() {
+                format!("已是最新版本 {}。", state.data.version)
+            } else {
+                format!("{} is already the latest version.", state.data.version)
+            }
         } else {
-            "welcome_body"
-        }),
-        "",
-    );
+            state.fill_all(&state.s("update_body"), "")
+        }
+    } else {
+        state.fill(
+            &state.s(if uninstall {
+                "uninstall_body"
+            } else {
+                "welcome_body"
+            }),
+            "",
+        )
+    };
+    if update
+        && state
+            .data
+            .update
+            .as_ref()
+            .map(|u| u.running_app)
+            .unwrap_or(false)
+        && !state.update_up_to_date()
+    {
+        welcome.push_str(if state.zh() {
+            "\n更新前请先关闭正在运行的应用。"
+        } else {
+            "\nClose the running app before updating."
+        });
+    }
+    if !update && !uninstall && !state.data.existing_version.is_empty() {
+        welcome.push('\n');
+        welcome.push_str(&state.fill_all(&state.s("existing_version"), ""));
+    }
     create_control(
         state,
         Some(Page::Welcome),
@@ -1602,7 +1761,19 @@ fn create_controls(state: &mut State) {
         40,
         IDC_WELCOME_BODY,
     );
-    let (labels, size_text) = if state.zh() {
+    let (labels, size_text) = if update {
+        if state.zh() {
+            (
+                ["已安装版本", "新版本", "发布者", "安装目录"],
+                String::new(),
+            )
+        } else {
+            (
+                ["Installed", "New version", "Publisher", "Install folder"],
+                String::new(),
+            )
+        }
+    } else if state.zh() {
         (
             ["版本", "发布者", "预计占用", "默认目录"],
             if state.data.install_size_bytes > 0 {
@@ -1621,17 +1792,40 @@ fn create_controls(state: &mut State) {
             },
         )
     };
-    let values = [
-        state.data.version.clone(),
-        if state.data.publisher.is_empty() {
-            "—".to_string()
-        } else {
-            state.data.publisher.clone()
-        },
-        size_text,
-        state.data.default_dir.clone(),
-    ];
-    let (row_start, row_step) = if uninstall { (46, 30) } else { (52, 36) };
+    let values = if update {
+        let new_version = state
+            .data
+            .update
+            .as_ref()
+            .map(|u| u.new_version.clone())
+            .unwrap_or_default();
+        [
+            state.data.version.clone(),
+            new_version,
+            if state.data.publisher.is_empty() {
+                "—".to_string()
+            } else {
+                state.data.publisher.clone()
+            },
+            state.data.default_dir.clone(),
+        ]
+    } else {
+        [
+            state.data.version.clone(),
+            if state.data.publisher.is_empty() {
+                "—".to_string()
+            } else {
+                state.data.publisher.clone()
+            },
+            size_text,
+            state.data.default_dir.clone(),
+        ]
+    };
+    let (row_start, row_step) = if uninstall || update {
+        (52, 30)
+    } else {
+        (52, 36)
+    };
     for i in 0..4 {
         let y = CONTENT_TOP + row_start + i as i32 * row_step;
         create_control(
@@ -1676,6 +1870,30 @@ fn create_controls(state: &mut State) {
             INNER_W,
             22,
             IDC_KEEP_DATA,
+        );
+    }
+
+    if update
+        && state
+            .data
+            .update
+            .as_ref()
+            .map(|u| !u.notes_url.is_empty())
+            .unwrap_or(false)
+    {
+        let notes_label = state.s("update_notes");
+        create_control(
+            state,
+            Some(Page::Welcome),
+            "BUTTON",
+            &notes_label,
+            WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP,
+            FontKind::Body,
+            INNER_X,
+            CONTENT_TOP + 52 + 4 * 30 + 2,
+            160,
+            32,
+            IDC_UPDATE_NOTES,
         );
     }
 
@@ -2018,6 +2236,23 @@ fn create_controls(state: &mut State) {
         22,
         IDC_DIR_SIZE,
     );
+
+    if !state.data.existing_version.is_empty() {
+        let note = state.fill_all(&state.s("existing_version"), "");
+        create_control(
+            state,
+            Some(Page::Directory),
+            "STATIC",
+            &note,
+            WINDOW_STYLE(0),
+            FontKind::Small,
+            INNER_X,
+            CONTENT_TOP + 112,
+            INNER_W,
+            20,
+            IDC_DIR_NOTE,
+        );
+    }
 
     // Installing: big centred percent, centred status, progress
     // bar, log field filling the rest of the card.
@@ -2681,6 +2916,7 @@ unsafe extern "system" fn wnd_proc(
                 // Esc via the dialog manager.
                 2 => state.cancel(),
                 IDC_BROWSE => state.browse_for_folder(),
+                IDC_UPDATE_NOTES => state.open_update_notes(),
                 IDC_AGREE => {
                     let enabled = is_checked(state.control(IDC_AGREE));
                     unsafe {
@@ -2858,34 +3094,77 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
                 _ => {}
             }
         }
-        // Window/taskbar icon from the extracted .ico. A .png icon
-        // cannot load through LoadImage; the PE icon (or default)
-        // stays for the window and the header tile.
-        let load_icon = |size: i32| -> HICON {
+        // Header/window icons rendered from the largest icon
+        // frame at the exact display size (tile size scaled by
+        // DPI): loading a 48px frame and stretching it to the
+        // 54px tile is what made the welcome icon blurry, and a
+        // .png icon could not load through LoadImage at all.
+        let dpi = unsafe {
+            let dc = GetDC(HWND::default());
+            let dpi = if dc.is_invalid() {
+                96
+            } else {
+                let value = GetDeviceCaps(dc, LOGPIXELSY);
+                let _ = ReleaseDC(HWND::default(), dc);
+                if value <= 0 {
+                    96
+                } else {
+                    value
+                }
+            };
+            dpi
+        };
+        let tile_px = ((TILE_SIZE * dpi + 95) / 96).max(TILE_SIZE);
+        let make_icon = |size: i32| -> HICON {
             let Some(path) = &data.icon_path else {
                 return HICON::default();
             };
-            if !path
-                .extension()
-                .map(|e| e.eq_ignore_ascii_case("ico"))
-                .unwrap_or(false)
-            {
+            let Ok(bytes) = std::fs::read(path) else {
                 return HICON::default();
+            };
+            let is_png = path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            let Ok(image) = engine::icon::icon_rgba_at(&bytes, is_png, size as u32) else {
+                return HICON::default();
+            };
+            // RGBA -> BGRA for the colour bitmap.
+            let mut bgra = image.pixels.clone();
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
             }
-            let path_w = wide(&path.to_string_lossy());
-            LoadImageW(
-                None,
-                PCWSTR(path_w.as_ptr()),
-                IMAGE_ICON,
-                size,
-                size,
-                LR_LOADFROMFILE,
-            )
-            .map(|handle| HICON(handle.0))
-            .unwrap_or_default()
+            unsafe {
+                let color = CreateBitmap(
+                    size,
+                    size,
+                    1,
+                    32,
+                    Some(bgra.as_ptr() as *const std::ffi::c_void),
+                );
+                let mask_bits = vec![0u8; ((size as usize).div_ceil(16) * 2) * size as usize];
+                let mask = CreateBitmap(
+                    size,
+                    size,
+                    1,
+                    1,
+                    Some(mask_bits.as_ptr() as *const std::ffi::c_void),
+                );
+                let info = ICONINFO {
+                    fIcon: true.into(),
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: mask,
+                    hbmColor: color,
+                };
+                let icon = CreateIconIndirect(&info).unwrap_or_default();
+                let _ = DeleteObject(color.into());
+                let _ = DeleteObject(mask.into());
+                icon
+            }
         };
-        let icon_big = load_icon(48);
-        let icon_small = load_icon(16);
+        let icon_big = make_icon(tile_px);
+        let icon_small = make_icon(16);
 
         let mut state = Box::new(State {
             data,

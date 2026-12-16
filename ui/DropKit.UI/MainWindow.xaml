@@ -150,6 +150,12 @@
                                            Style="{StaticResource InfoValueTextStyle}" />
                             </Grid>
 
+                            <!-- 更新确认：查看更新说明（仅更新模式且 feed 带 notes_url 时显示）。 -->
+                            <Button x:Name="UpdateNotesButton" Visibility="Collapsed"
+                                    HorizontalAlignment="Left"
+                                    Style="{StaticResource WizardButtonStyle}"
+                                    AutomationProperties.AutomationId="UpdateNotesButton" />
+
                             <!-- 卸载确认：保留用户文件选项（仅卸载模式显示）。 -->
                             <StackPanel x:Name="KeepDataPanel" Spacing="12"
                                         Visibility="Collapsed">
@@ -264,6 +270,10 @@
                                             Style="{StaticResource WizardButtonStyle}"
                                             AutomationProperties.AutomationId="BrowseButton" />
                                 </Grid>
+                                <TextBlock x:Name="ExistingVersionText" FontSize="13"
+                                           Style="{StaticResource SecondaryTextStyle}"
+                                           TextWrapping="Wrap" Visibility="Collapsed"
+                                           AutomationProperties.AutomationId="ExistingVersionText" />
                                 <TextBlock x:Name="DirErrorText" FontSize="13" TextWrapping="Wrap"
                                            Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                                            Visibility="Collapsed" />
@@ -411,6 +421,9 @@
                     <Button x:Name="UninstallButton" Visibility="Collapsed"
                             Style="{StaticResource WizardPrimaryButtonStyle}"
                             AutomationProperties.AutomationId="UninstallButton" />
+                    <Button x:Name="UpdateButton" Visibility="Collapsed"
+                            Style="{StaticResource WizardPrimaryButtonStyle}"
+                            AutomationProperties.AutomationId="UpdateButton" />
                     <Button x:Name="FinishButton" Visibility="Collapsed"
                             Style="{StaticResource WizardPrimaryButtonStyle}"
                             AutomationProperties.AutomationId="FinishButton" />

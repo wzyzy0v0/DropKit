@@ -68,6 +68,8 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <TextBox x:Name="AppNameBox" Grid.Row="0" Grid.Column="0"
                                          Header="应用名" PlaceholderText="My App"
@@ -102,7 +104,7 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox x:Name="IconBox"
-                                         Header="图标文件" PlaceholderText="可选，.ico / .png 路径"
+                                         Header="软件图标" PlaceholderText="可选，.ico / .png 路径（欢迎页原样显示）"
                                          AutomationProperties.AutomationId="IconBox" />
                                     <Button x:Name="IconBrowseButton" Content="浏览" Grid.Column="1"
                                             VerticalAlignment="Bottom"
@@ -147,6 +149,42 @@
                                     <ComboBoxItem Content="无" IsSelected="True" />
                                     <ComboBoxItem Content="GitHub Releases" />
                                     <ComboBoxItem Content="自定义 feed 地址" />
+                                </ComboBox>
+                                <Grid Grid.Row="6" Grid.Column="0" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="InstallerIconBox"
+                                         Header="安装器图标" PlaceholderText="留空自动合成（软件图标 + 下载角标）"
+                                         AutomationProperties.AutomationId="InstallerIconBox" />
+                                    <Button x:Name="InstallerIconBrowseButton" Content="浏览" Grid.Column="1"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.AutomationId="InstallerIconBrowseButton" />
+                                </Grid>
+                                <ComboBox x:Name="InstallerIconPresetBox" Grid.Row="6" Grid.Column="1"
+                                          Header="安装器图标来源" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="InstallerIconPresetBox">
+                                    <ComboBoxItem Content="自动合成（加下载角标）" IsSelected="True" />
+                                    <ComboBoxItem Content="自定义图标文件" />
+                                </ComboBox>
+                                <Grid Grid.Row="7" Grid.Column="0" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="UninstallerIconBox"
+                                         Header="卸载器图标" PlaceholderText="留空自动合成（软件图标 + 卸载角标）"
+                                         AutomationProperties.AutomationId="UninstallerIconBox" />
+                                    <Button x:Name="UninstallerIconBrowseButton" Content="浏览" Grid.Column="1"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.AutomationId="UninstallerIconBrowseButton" />
+                                </Grid>
+                                <ComboBox x:Name="UninstallerIconPresetBox" Grid.Row="7" Grid.Column="1"
+                                          Header="卸载器图标来源" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="UninstallerIconPresetBox">
+                                    <ComboBoxItem Content="自动合成（加卸载角标）" IsSelected="True" />
+                                    <ComboBoxItem Content="自定义图标文件" />
                                 </ComboBox>
                             </Grid>
                             <Grid ColumnSpacing="10">

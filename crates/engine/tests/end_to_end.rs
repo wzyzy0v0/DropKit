@@ -333,9 +333,17 @@ fn custom_page_answers_drive_components_state_and_icon() {
     std::fs::create_dir_all(src.join("app")).unwrap();
     std::fs::write(src.join("app/hello.txt"), "hello").unwrap();
     std::fs::write(src.join("app/docs.txt"), "docs").unwrap();
-    // Minimal PNG signature payload; the packer only checks the
-    // signature for .png icons (runtime decoding is the GUI's job).
-    let png: Vec<u8> = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+    // A real 64x64 PNG: the packer decodes the icon to
+    // synthesize badged installer/uninstaller icons.
+    let png = engine::icon::encode_png(
+        &engine::icon::RgbaImage {
+            width: 64,
+            height: 64,
+            pixels: [30, 120, 200, 255].repeat(64 * 64),
+        },
+        None,
+    )
+    .unwrap();
     std::fs::write(src.join("app.png"), &png).unwrap();
     let spec = InstallerSpec::from_toml(
         r#"
@@ -382,7 +390,7 @@ title = "Owner"
 "#,
     )
     .unwrap();
-    let bytes = build_package(&spec, &src, b"FAKE-STUB", 3).unwrap();
+    let bytes = build_package(&spec, &src, &engine::pe_icon::minimal_stub_pe(), 3).unwrap();
     let pkg = root.join("setup.exe");
     std::fs::write(&pkg, bytes).unwrap();
 
@@ -391,6 +399,7 @@ title = "Owner"
     let install_dir = root.join("install");
     let mut package = Package::open(&pkg).unwrap();
     assert!(package.manifest.icon.is_some());
+    assert!(package.manifest.uninstaller_stub.is_some());
     let mut opts = options(&install_dir);
     let mut answers = std::collections::BTreeMap::new();
     answers.insert("extras".to_string(), engine::AnswerValue::Choices(vec![]));
@@ -399,6 +408,7 @@ title = "Owner"
         engine::AnswerValue::Text("ci".to_string()),
     );
     opts.answers = Some(answers);
+    opts.self_exe = Some(pkg.clone());
     let mut log = |_: &str| {};
     install(&mut package, &platform, &opts, &mut log).unwrap();
     assert!(install_dir.join("hello.txt").exists());
@@ -414,6 +424,14 @@ title = "Owner"
         std::fs::read(install_dir.join(".dropkit/app.png")).unwrap(),
         png
     );
+    // uninstall.exe assembled from the uninstaller stub variant:
+    // same length as setup (shared payload offsets), different
+    // icon resources, still opens as a package.
+    let setup_bytes = std::fs::read(&pkg).unwrap();
+    let uninstall_bytes = std::fs::read(install_dir.join("uninstall.exe")).unwrap();
+    assert_eq!(setup_bytes.len(), uninstall_bytes.len());
+    assert_ne!(setup_bytes, uninstall_bytes);
+    assert!(Package::open(&install_dir.join("uninstall.exe")).is_ok());
     let display_icon = platform.display_icon.lock().unwrap().clone().unwrap();
     assert!(display_icon.ends_with("app.png"), "{display_icon}");
     uninstall(&install_dir, &platform, &mut log).unwrap();

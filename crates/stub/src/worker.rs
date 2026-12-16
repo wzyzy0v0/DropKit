@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use engine::protocol::{Inbound, Outbound, PROTOCOL_VERSION};
 use engine::{
-    install_with_progress, uninstall_with_progress, Error, ExitCode, InstallOptions, Package,
-    Platform,
+    apply_update_with_progress, install_with_progress, main_process_running,
+    uninstall_with_progress, Error, ExitCode, InstallOptions, Package, Platform,
 };
 
 use crate::pipe::PipeConn;
@@ -62,6 +62,7 @@ fn run_worker_inner(
     enum Command {
         Install(engine::protocol::InstallRequest),
         Uninstall { dir: String, keep_user_data: bool },
+        Update { dir: String, feed: Option<String> },
     }
     let command = match Inbound::from_json_line(&line) {
         Ok(Inbound::Install { options }) => Command::Install(options),
@@ -72,6 +73,7 @@ fn run_worker_inner(
             dir,
             keep_user_data,
         },
+        Ok(Inbound::Update { dir, feed }) => Command::Update { dir, feed },
         Ok(_) => {
             send(&Outbound::Error {
                 exit_code: ExitCode::InvalidArgs as i32,
@@ -140,6 +142,30 @@ fn run_worker_inner(
             } => {
                 let dir = PathBuf::from(dir);
                 uninstall_with_progress(&dir, platform, &mut log, &mut progress, *keep_user_data)?;
+                Ok(dir)
+            }
+            Command::Update { dir, feed } => {
+                let dir = PathBuf::from(dir);
+                let exe = std::env::current_exe()
+                    .map_err(|e| Error::Payload(format!("cannot locate own executable: {e}")))?;
+                let package = Package::open(&exe)?;
+                let spec = &package.manifest.spec;
+                // Final guard behind the wizard's prompt: never
+                // replace files under a running main process.
+                if main_process_running(&dir, spec.app.main_exe.as_deref()) {
+                    return Err(Error::Install(format!(
+                        "{} is still running; close it and try the update again",
+                        spec.app.name
+                    )));
+                }
+                apply_update_with_progress(
+                    spec,
+                    &dir,
+                    platform,
+                    feed.as_deref(),
+                    &mut log,
+                    &mut progress,
+                )?;
                 Ok(dir)
             }
         }

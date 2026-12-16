@@ -159,6 +159,11 @@ public sealed class ProtocolClient : IDisposable
         });
     }
 
+    public Task SendUpdateAsync()
+    {
+        return SendJsonAsync(new JsonObject { ["type"] = "update" });
+    }
+
     public Task SendCancelAsync()
     {
         return SendJsonAsync(new JsonObject { ["type"] = "cancel" });

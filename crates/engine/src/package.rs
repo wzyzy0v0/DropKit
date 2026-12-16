@@ -80,6 +80,15 @@ pub struct Manifest {
     /// simply have no icon and keep the DropKit default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<ManifestIcon>,
+    /// Uninstaller stub variant (same byte length as the setup
+    /// stub, uninstall-badge icon resources), packed as a payload
+    /// blob. Install assembles `uninstall.exe` from it plus this
+    /// package's payload tail, so the uninstaller file icon
+    /// differs from the setup file icon. Absent when no icon is
+    /// configured (uninstall.exe is then a plain copy of setup,
+    /// keeping any Authenticode signature) and in old packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstaller_stub: Option<ManifestFile>,
 }
 
 /// Packed application icon. `file.path` is the name it is written
@@ -263,41 +272,50 @@ pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option
     }
 }
 
-/// Read and validate the `[app] icon` file (relative to the config
-/// directory). Returns the packed file name (`app.ico`/`app.png`)
-/// and the raw bytes. `Ok(None)` when no icon is configured.
-pub fn read_app_icon(spec: &InstallerSpec, base_dir: &Path) -> Result<Option<(String, Vec<u8>)>> {
-    let Some(rel) = spec.app_icon_path() else {
-        return Ok(None);
-    };
+/// Read and validate one configured icon file (relative to the
+/// config directory). Returns the packed file name
+/// (`app.ico`/`app.png`) and the raw bytes.
+fn read_icon_file(rel: &str, field: &str, base_dir: &Path) -> Result<(String, Vec<u8>)> {
     let path = base_dir.join(rel);
     let data = std::fs::read(&path).map_err(|e| {
         Error::Config(vec![format!(
-            "app.icon '{rel}' cannot be read ({}): {e}",
+            "{field} '{rel}' cannot be read ({}): {e}",
             path.display()
         )])
     })?;
     if data.len() > 2 * 1024 * 1024 {
         return Err(Error::Config(vec![format!(
-            "app.icon '{rel}' is {} bytes; icons are capped at 2 MiB",
+            "{field} '{rel}' is {} bytes; icons are capped at 2 MiB",
             data.len()
         )]));
     }
     let lower = rel.to_lowercase();
     if lower.ends_with(".ico") {
         crate::pe_icon::parse_ico(&data)?;
-        Ok(Some(("app.ico".to_string(), data)))
+        // Frames must decode: badge synthesis and the display
+        // image are built from them at pack time.
+        crate::icon::decode_ico(&data)?;
+        Ok(("app.ico".to_string(), data))
     } else if lower.ends_with(".png") {
         if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(Error::Config(vec![format!(
-                "app.icon '{rel}' does not start with a PNG signature"
+                "{field} '{rel}' does not start with a PNG signature"
             )]));
         }
-        Ok(Some(("app.png".to_string(), data)))
+        crate::icon::decode_png(&data)?;
+        Ok(("app.png".to_string(), data))
     } else {
         Err(Error::Config(vec![format!(
-            "app.icon '{rel}' must be a .ico or .png file"
+            "{field} '{rel}' must be a .ico or .png file"
         )]))
+    }
+}
+
+/// Read the `[app] icon` file; `Ok(None)` when not configured.
+pub fn read_app_icon(spec: &InstallerSpec, base_dir: &Path) -> Result<Option<(String, Vec<u8>)>> {
+    match spec.app_icon_path() {
+        None => Ok(None),
+        Some(rel) => Ok(Some(read_icon_file(rel, "app.icon", base_dir)?)),
     }
 }
 
@@ -324,18 +342,73 @@ pub fn build_package_with_frontend(
     let collected = collect_files(spec, base_dir)?;
     let license_text = read_license_text(spec, base_dir)?;
     let app_icon = read_app_icon(spec, base_dir)?;
-    // An .ico also replaces the stub PE icon resources, so the
-    // setup/uninstaller file icon is the application icon. This
-    // needs a real PE stub and fails loudly otherwise (see
-    // pe_icon); a .png icon is runtime-only (wizard header +
-    // DisplayIcon file).
+    let installer_custom = match &spec.app.installer_icon {
+        None => None,
+        Some(rel) => Some(read_icon_file(rel, "app.installer_icon", base_dir)?),
+    };
+    let uninstaller_custom = match &spec.app.uninstaller_icon {
+        None => None,
+        Some(rel) => Some(read_icon_file(rel, "app.uninstaller_icon", base_dir)?),
+    };
+    // Setup/uninstaller file icons: custom icons as-is, otherwise
+    // synthesized from the software icon with a corner badge
+    // (download arrow / close cross). The wizard header keeps the
+    // software icon unchanged. Both synthesized/custom icons are
+    // re-framed at standard sizes and padded to identical frame
+    // lengths, so the installer and uninstaller stubs have the
+    // same byte length and share one payload; the uninstaller
+    // stub travels as a payload blob and install assembles
+    // uninstall.exe from it plus the payload tail. This needs a
+    // real PE stub and fails loudly otherwise (see pe_icon).
+    let synthesize = |custom: &Option<(String, Vec<u8>)>,
+                      badge: crate::icon::IconBadge|
+     -> Result<Option<Vec<u8>>> {
+        match custom {
+            Some((name, data)) => Ok(Some(crate::icon::synthesize_ico(
+                data,
+                name.ends_with(".png"),
+                None,
+            )?)),
+            None => match &app_icon {
+                Some((name, data)) => Ok(Some(crate::icon::synthesize_ico(
+                    data,
+                    name.ends_with(".png"),
+                    Some(badge),
+                )?)),
+                None => Ok(None),
+            },
+        }
+    };
+    let installer_ico = synthesize(&installer_custom, crate::icon::IconBadge::Install)?;
+    let uninstaller_ico = synthesize(&uninstaller_custom, crate::icon::IconBadge::Uninstall)?;
+    let (installer_ico, uninstaller_ico) = match (installer_ico, uninstaller_ico) {
+        (Some(a), Some(b)) => {
+            let (a, b) = crate::icon::equalize_ico_pair(&a, &b)?;
+            (Some(a), Some(b))
+        }
+        pair => pair,
+    };
     let stub_owned;
-    let stub_bytes = match &app_icon {
-        Some((name, data)) if name.ends_with(".ico") => {
-            stub_owned = crate::pe_icon::replace_pe_icon(stub_bytes, data)?;
+    let stub_bytes = match &installer_ico {
+        Some(ico) => {
+            stub_owned = crate::pe_icon::replace_pe_icon(stub_bytes, ico)?;
             &stub_owned
         }
-        _ => stub_bytes,
+        None => stub_bytes,
+    };
+    let uninstaller_stub_bytes: Option<Vec<u8>> = match &uninstaller_ico {
+        Some(ico) => {
+            let mut bytes = crate::pe_icon::replace_pe_icon(stub_bytes, ico)?;
+            // Same length as the setup stub so payload offsets in
+            // the manifest stay valid for the assembled
+            // uninstall.exe; zero padding sits between the PE and
+            // the payload, which the footer search tolerates.
+            if bytes.len() < stub_bytes.len() {
+                bytes.resize(stub_bytes.len(), 0);
+            }
+            Some(bytes)
+        }
+        None => None,
     };
     let payload_offset = stub_bytes.len() as u64;
     let mut out = Vec::with_capacity(stub_bytes.len() + 64 * 1024);
@@ -359,7 +432,10 @@ pub fn build_package_with_frontend(
         out.extend_from_slice(&compressed);
     }
 
-    let icon = match &app_icon {
+    // Welcome/display icon: the software icon as uploaded, or the
+    // custom installer icon when no software icon was given.
+    let display_icon = app_icon.as_ref().or(installer_custom.as_ref());
+    let icon = match display_icon {
         None => None,
         Some((name, data)) => {
             let compressed = zstd::encode_all(&data[..], zstd_level)
@@ -375,6 +451,25 @@ pub fn build_package_with_frontend(
             offset += compressed.len() as u64;
             out.extend_from_slice(&compressed);
             Some(ManifestIcon { file })
+        }
+    };
+
+    let uninstaller_stub = match &uninstaller_stub_bytes {
+        None => None,
+        Some(data) => {
+            let compressed = zstd::encode_all(&data[..], zstd_level)
+                .map_err(|e| Error::Payload(format!("zstd compress uninstaller stub: {e}")))?;
+            let file = ManifestFile {
+                path: "uninstaller-stub.exe".to_string(),
+                size: data.len() as u64,
+                sha256: sha256_hex(data),
+                offset,
+                compressed_size: compressed.len() as u64,
+                component: None,
+            };
+            offset += compressed.len() as u64;
+            out.extend_from_slice(&compressed);
+            Some(file)
         }
     };
 
@@ -418,6 +513,7 @@ pub fn build_package_with_frontend(
         frontend,
         license_text,
         icon,
+        uninstaller_stub,
     };
     let manifest_json = serde_json::to_vec(&manifest)
         .map_err(|e| Error::Payload(format!("manifest serialize: {e}")))?;
@@ -615,6 +711,47 @@ impl Package {
         let target = dest_dir.join(&icon.file.path);
         std::fs::write(&target, &data)?;
         Ok(Some(target))
+    }
+
+    /// Extract a high-resolution display PNG of the application
+    /// icon (largest frame, no badge) into `dest_dir` as
+    /// `app-display.png`, for the wizard header. Rendering the
+    /// `.ico` directly let decoders pick a small frame and scale
+    /// it up, which is what made the welcome icon blurry.
+    pub fn extract_display_icon(&mut self, dest_dir: &Path) -> Result<Option<PathBuf>> {
+        let Some(icon) = self.manifest.icon.clone() else {
+            return Ok(None);
+        };
+        let data = self.read_file(&icon.file)?;
+        let png = crate::icon::display_png(&data, !icon.is_ico())?;
+        std::fs::create_dir_all(dest_dir)?;
+        let target = dest_dir.join("app-display.png");
+        std::fs::write(&target, &png)?;
+        Ok(Some(target))
+    }
+
+    /// The payload tail of the running setup file (payload +
+    /// manifest + footer, certificate table excluded), for
+    /// assembling uninstall.exe from the uninstaller stub variant
+    /// plus this tail. Offsets stay valid because both stubs have
+    /// the same byte length.
+    pub fn payload_tail(&self, self_exe: &Path) -> Result<Vec<u8>> {
+        let mut file = File::open(self_exe)?;
+        let total = file.metadata()?.len();
+        let header_len = total.min(64 * 1024) as usize;
+        let mut header = vec![0u8; header_len];
+        file.read_exact(&mut header)?;
+        let authenticode = crate::signing::authenticode_table(&header, total);
+        let (footer_pos, _) = find_footer(&mut file, total, authenticode)?;
+        let start = self.manifest.payload_offset;
+        let end = footer_pos + FOOTER_LEN;
+        if end <= start || end > total {
+            return Err(Error::Payload("payload tail bounds are invalid".into()));
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut tail)?;
+        Ok(tail)
     }
 
     /// Extract the packed front end into `dest_dir` (created if needed),

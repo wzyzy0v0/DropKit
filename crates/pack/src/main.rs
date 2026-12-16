@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use engine::{
-    build_package_with_frontend, collect_files, collect_frontend_files, feed_for_release,
+    build_package_with_frontend, collect_files, collect_frontend_files, feed_for_release_with_data,
     read_app_icon, read_license_text, FrontendSource, InstallerSpec, Package, Signer,
     SigntoolSigner,
 };
@@ -180,6 +180,10 @@ enum Command {
         /// (mirroring install paths) for upload next to the feed
         #[arg(long)]
         copy_to: Option<PathBuf>,
+        /// Release-notes page recorded in the feed (shown by the
+        /// update wizard as "view release notes")
+        #[arg(long)]
+        notes_url: Option<String>,
     },
     /// Sign a built package with signtool (Authenticode)
     Sign {
@@ -376,6 +380,7 @@ fn run(cli: Cli) -> Result<(), String> {
             out,
             base_url,
             copy_to,
+            notes_url,
         } => {
             let (spec, base) = load_spec(&config)?;
             let collected = collect_files(&spec, &base).map_err(|e| e.to_string())?;
@@ -383,11 +388,7 @@ fn run(cli: Cli) -> Result<(), String> {
             for (disk, dest, _component) in &collected {
                 let data = std::fs::read(disk)
                     .map_err(|e| format!("cannot read {}: {e}", disk.display()))?;
-                entries.push((
-                    dest.clone(),
-                    data.len() as u64,
-                    engine::package::sha256_hex(&data),
-                ));
+                entries.push((dest.clone(), data.clone()));
                 if let Some(copy_to) = &copy_to {
                     let target = copy_to.join(dest.replace('/', std::path::MAIN_SEPARATOR_STR));
                     if let Some(parent) = target.parent() {
@@ -398,7 +399,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
                 }
             }
-            let feed = feed_for_release(&spec, entries, base_url.as_deref());
+            let mut feed = feed_for_release_with_data(&spec, entries, base_url.as_deref());
+            feed.releases[0].notes_url = notes_url;
             let json = serde_json::to_string_pretty(&feed).map_err(|e| e.to_string())?;
             if let Some(parent) = out.parent() {
                 if !parent.as_os_str().is_empty() {

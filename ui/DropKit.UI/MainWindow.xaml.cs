@@ -74,10 +74,18 @@ public sealed partial class MainWindow : Window
         "step_uninstall_confirm", "step_uninstall", "step_done",
     };
 
-    private string[] StepStringKeys =>
-        _init is { IsUninstall: true } ? UninstallStepKeys : InstallStepKeys;
+    private static readonly string[] UpdateStepKeys =
+    {
+        "step_update_confirm", "step_update", "step_done",
+    };
+
+    private string[] StepStringKeys => IsUpdate
+        ? UpdateStepKeys
+        : _init is { IsUninstall: true } ? UninstallStepKeys : InstallStepKeys;
 
     private bool IsUninstall => _init is { IsUninstall: true };
+
+    private bool IsUpdate => _init is { IsUpdate: true };
 
     private readonly LaunchOptions _launch;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
@@ -249,28 +257,40 @@ public sealed partial class MainWindow : Window
         TitleBarIcon.Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>应用图标（init.app.icon_path）：.ico 设窗口/任务栏
-    /// 图标，头部与标题栏图换成应用图标。失败保持默认 logo。</summary>
-    private void ApplyAppIcon(string iconPath)
+    /// <summary>应用图标：.ico 设窗口/任务栏图标；头部大图标用协调
+    /// 进程下发的高清显示图（最大帧 PNG、无角标），按显示尺寸乘 DPI
+    /// 解码，避免小帧放大模糊。失败保持默认 logo。</summary>
+    private void ApplyAppIcon(string iconPath, string displayPath)
     {
-        if (string.IsNullOrWhiteSpace(iconPath) || !File.Exists(iconPath))
+        if (!string.IsNullOrWhiteSpace(iconPath) && File.Exists(iconPath) &&
+            iconPath.EndsWith(".ico", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                AppWindow.SetIcon(iconPath);
+            }
+            catch
+            {
+                // 窗口图标设置失败不挡安装流程。
+            }
+        }
+        var shown = !string.IsNullOrWhiteSpace(displayPath) && File.Exists(displayPath)
+            ? displayPath
+            : iconPath;
+        if (string.IsNullOrWhiteSpace(shown) || !File.Exists(shown))
         {
             return;
         }
         try
         {
-            if (iconPath.EndsWith(".ico", StringComparison.OrdinalIgnoreCase))
+            var scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+            var image = new BitmapImage(new Uri(shown))
             {
-                AppWindow.SetIcon(iconPath);
-            }
-        }
-        catch
-        {
-            // 窗口图标设置失败不挡安装流程。
-        }
-        try
-        {
-            var image = new BitmapImage(new Uri(iconPath));
+                // 头部图标显示 54px；按 DPI 解码到实际像素（至少
+                // 2 倍），源图是最大帧，下采样保持清晰。
+                DecodePixelWidth = Math.Max(108, (int)Math.Ceiling(54 * scale)),
+                DecodePixelType = DecodePixelType.Physical,
+            };
             LogoImage.Source = image;
             LogoImage.Visibility = Visibility.Visible;
             TitleBarIcon.Source = image;
@@ -363,7 +383,7 @@ public sealed partial class MainWindow : Window
     /// <summary>当前页对应的步骤序号。自定义页映射到组件步；连接中
     /// 还没进向导，给 -1（全未到）；成功结果页给 6（六步全完成打勾），
     /// 失败停在安装步。</summary>
-    private int CurrentStepIndex => IsUninstall
+    private int CurrentStepIndex => IsUninstall || IsUpdate
         ? _page switch
         {
             WizardPage.Welcome => 0,
@@ -467,6 +487,8 @@ public sealed partial class MainWindow : Window
         BackButton.Click += OnBackClick;
         InstallButton.Click += OnInstallClick;
         UninstallButton.Click += OnUninstallClick;
+        UpdateButton.Click += OnUpdateClick;
+        UpdateNotesButton.Click += OnUpdateNotesClick;
         FinishButton.Click += OnFinishClick;
         CancelButton.Click += OnCancelClick;
         BrowseButton.Click += OnBrowseClick;
@@ -596,7 +618,8 @@ public sealed partial class MainWindow : Window
                 {
                     _targetPercent = 100;
                     var body = _strings.Get(
-                        IsUninstall ? "uninstall_done_body" : "done_body",
+                        IsUninstall ? "uninstall_done_body"
+                            : IsUpdate ? "update_done_body" : "done_body",
                         _init?.App, done.InstalledDir);
                     if (done.ExitCode == 3010)
                     {
@@ -609,7 +632,8 @@ public sealed partial class MainWindow : Window
                     {
                         _installing = false;
                         ShowResult(success: true,
-                            _strings.Get(IsUninstall ? "uninstall_done_title" : "done_title"), body,
+                            _strings.Get(IsUninstall ? "uninstall_done_title"
+                                : IsUpdate ? "update_done_title" : "done_title"), body,
                             detail: done.InstalledDir, exitCode: null);
                     };
                 }
@@ -619,8 +643,10 @@ public sealed partial class MainWindow : Window
                     {
                         _installing = false;
                         ShowErrorResult(
-                            _strings.Get(IsUninstall ? "uninstall_failed_title" : "error_title"),
-                            _strings.Get(IsUninstall ? "uninstall_error_body" : "error_body"),
+                            _strings.Get(IsUninstall ? "uninstall_failed_title"
+                                : IsUpdate ? "update_failed_title" : "error_title"),
+                            _strings.Get(IsUninstall ? "uninstall_error_body"
+                                : IsUpdate ? "update_error_body" : "error_body"),
                             detail: "",
                             exitCode: done.ExitCode);
                     };
@@ -634,8 +660,10 @@ public sealed partial class MainWindow : Window
                 {
                     _installing = false;
                     ShowErrorResult(
-                        _strings.Get(IsUninstall ? "uninstall_failed_title" : "error_title"),
-                        _strings.Get(IsUninstall ? "uninstall_error_body" : "error_body"),
+                        _strings.Get(IsUninstall ? "uninstall_failed_title"
+                            : IsUpdate ? "update_failed_title" : "error_title"),
+                        _strings.Get(IsUninstall ? "uninstall_error_body"
+                            : IsUpdate ? "update_error_body" : "error_body"),
                         detail: error.Message,
                         exitCode: error.ExitCode);
                 };
@@ -724,7 +752,7 @@ public sealed partial class MainWindow : Window
                     break;
             }
         }
-        ApplyAppIcon(data.App.IconPath);
+        ApplyAppIcon(data.App.IconPath, data.App.IconDisplayPath);
         ApplyStrings();
         BuildComponentList(data);
         LicenseTextBox.Text = string.IsNullOrWhiteSpace(data.LicenseText)
@@ -742,7 +770,8 @@ public sealed partial class MainWindow : Window
         // 窗口标题含应用名，CI 与用户都能一眼确认装的是什么。
         Title = _init is null
             ? "DropKit"
-            : $"{appName} {_strings.Get(IsUninstall ? "uninstall_window_suffix" : "window_title_suffix")}";
+            : $"{appName} {_strings.Get(IsUninstall ? "uninstall_window_suffix"
+                : IsUpdate ? "update_window_suffix" : "window_title_suffix")}";
         TitleBarText.Text = Title;
         FooterPoweredText.Text = _strings.Get("powered_by", app);
         HeaderAppName.Text = appName;
@@ -765,24 +794,58 @@ public sealed partial class MainWindow : Window
         PreviewBar.Message = _strings.Get("preview_banner");
 
         ConnectingText.Text = _strings.Get("connecting");
-        WelcomeTitle.Text = _strings.Get(IsUninstall ? "uninstall_title" : "welcome_title", app);
-        WelcomeBody.Text = _strings.Get(IsUninstall ? "uninstall_body" : "welcome_body", app);
+        WelcomeTitle.Text = _strings.Get(
+            IsUninstall ? "uninstall_title" : IsUpdate ? "update_title" : "welcome_title", app);
+        WelcomeBody.Text = IsUpdate && _init?.Update is { UpToDate: true }
+            ? _strings.Get("update_up_to_date", app)
+            : _strings.Get(
+                IsUninstall ? "uninstall_body" : IsUpdate ? "update_body" : "welcome_body", app);
+        if (IsUpdate && _init?.Update is { RunningApp: true, UpToDate: false })
+        {
+            WelcomeBody.Text += Environment.NewLine + _strings.Get("update_running", app);
+        }
+        if (!IsUpdate && !IsUninstall &&
+            !string.IsNullOrWhiteSpace(_init?.ExistingVersion))
+        {
+            WelcomeBody.Text += Environment.NewLine +
+                _strings.Get("existing_version", app);
+        }
         KeepDataPanel.Visibility = VisibleIf(IsUninstall);
         KeepDataCheckBox.Content = _strings.Get("keep_user_data", app);
+        UpdateNotesButton.Content = _strings.Get("update_notes", app);
+        UpdateNotesButton.Visibility = VisibleIf(
+            IsUpdate && !string.IsNullOrWhiteSpace(_init?.Update?.NotesUrl));
+        ExistingVersionText.Text = _strings.Get("existing_version", app);
+        ExistingVersionText.Visibility = VisibleIf(
+            !IsUpdate && !IsUninstall &&
+            !string.IsNullOrWhiteSpace(_init?.ExistingVersion));
 
         // 欢迎页信息卡：缺哪项藏哪行；预计占用只在协调进程下发了
         // install_size_bytes（> 0）时显示，不编数字。
-        SetInfoRow(InfoVersionLabel, InfoVersionValue,
-            _strings.Get("info_version", app), app?.Version);
-        SetInfoRow(InfoPublisherLabel, InfoPublisherValue,
-            _strings.Get("info_publisher", app), app?.Publisher);
-        SetInfoRow(InfoSizeLabel, InfoSizeValue,
-            _strings.Get("info_size", app),
-            _init is { InstallSizeBytes: > 0 }
-                ? FormatSize(_init.InstallSizeBytes)
-                : null);
+        if (IsUpdate)
+        {
+            SetInfoRow(InfoVersionLabel, InfoVersionValue,
+                _strings.Get("info_installed_version", app), app?.Version);
+            SetInfoRow(InfoPublisherLabel, InfoPublisherValue,
+                _strings.Get("info_new_version", app), _init?.Update?.NewVersion);
+            SetInfoRow(InfoSizeLabel, InfoSizeValue,
+                _strings.Get("info_publisher", app), app?.Publisher);
+        }
+        else
+        {
+            SetInfoRow(InfoVersionLabel, InfoVersionValue,
+                _strings.Get("info_version", app), app?.Version);
+            SetInfoRow(InfoPublisherLabel, InfoPublisherValue,
+                _strings.Get("info_publisher", app), app?.Publisher);
+            SetInfoRow(InfoSizeLabel, InfoSizeValue,
+                _strings.Get("info_size", app),
+                _init is { InstallSizeBytes: > 0 }
+                    ? FormatSize(_init.InstallSizeBytes)
+                    : null);
+        }
         SetInfoRow(InfoDirLabel, InfoDirValue,
-            _strings.Get(IsUninstall ? "info_install_dir" : "info_dir", app), _init?.DefaultDir);
+            _strings.Get(IsUninstall || IsUpdate ? "info_install_dir" : "info_dir", app),
+            _init?.DefaultDir);
 
 
         LicenseTitle.Text = _strings.Get("license_title", app);
@@ -797,13 +860,17 @@ public sealed partial class MainWindow : Window
         StartMenuShortcutCheckBox.Content = _strings.Get("start_menu_shortcut", app);
 
         InstallingTitle.Text = _strings.Get(
-            IsUninstall ? "uninstalling_title" : "installing_title", app);
+            IsUninstall ? "uninstalling_title"
+                : IsUpdate ? "updating_title" : "installing_title", app);
         InstallingHint.Text = _strings.Get(
-            IsUninstall ? "uninstalling_hint" : "installing_hint", app);
-        LogLabel.Text = _strings.Get(IsUninstall ? "log_label_uninstall" : "log_label", app);
+            IsUninstall ? "uninstalling_hint"
+                : IsUpdate ? "updating_hint" : "installing_hint", app);
+        LogLabel.Text = _strings.Get(
+            IsUninstall ? "log_label_uninstall"
+                : IsUpdate ? "log_label_update" : "log_label", app);
 
         ResultDirLabel.Text = _strings.Get(
-            IsUninstall ? "info_install_dir" : "result_dir_label", app);
+            IsUninstall || IsUpdate ? "info_install_dir" : "result_dir_label", app);
         LaunchCheckBox.Content = _strings.Get("launch_after", app);
 
         UpdateSelectedSize();
@@ -812,6 +879,8 @@ public sealed partial class MainWindow : Window
         NextButton.Content = _strings.Get("next", app);
         InstallButton.Content = _strings.Get("install", app);
         UninstallButton.Content = _strings.Get("uninstall", app);
+        UpdateButton.Content = _strings.Get(
+            _init?.Update is { UpToDate: true } ? "finish" : "update", app);
         FinishButton.Content = _strings.Get("finish", app);
         CancelButton.Content = _strings.Get("cancel", app);
         BrowseButton.Content = _strings.Get("browse", app);
@@ -1232,6 +1301,7 @@ public sealed partial class MainWindow : Window
         var primary = page switch
         {
             WizardPage.Welcome when IsUninstall => UninstallButton,
+            WizardPage.Welcome when IsUpdate => UpdateButton,
             WizardPage.Welcome or WizardPage.License or WizardPage.Components
                 or WizardPage.Custom => NextButton,
             WizardPage.Directory => InstallButton,
@@ -1249,12 +1319,14 @@ public sealed partial class MainWindow : Window
         BackButton.Visibility = VisibleIf(
             _page is WizardPage.License or WizardPage.Components
                 or WizardPage.Custom or WizardPage.Directory);
-        NextButton.Visibility = VisibleIf(!IsUninstall &&
+        NextButton.Visibility = VisibleIf(!IsUninstall && !IsUpdate &&
             _page is WizardPage.Welcome or WizardPage.License
                 or WizardPage.Components or WizardPage.Custom);
         InstallButton.Visibility = VisibleIf(_page == WizardPage.Directory);
         UninstallButton.Visibility = VisibleIf(
             IsUninstall && _page == WizardPage.Welcome);
+        UpdateButton.Visibility = VisibleIf(
+            IsUpdate && _page == WizardPage.Welcome);
         FinishButton.Visibility = VisibleIf(_page == WizardPage.Result);
         // 安装进行中与结果页不给取消：前者事务不打断，后者用完成/关闭收尾。
         CancelButton.Visibility = VisibleIf(
@@ -1464,6 +1536,125 @@ public sealed partial class MainWindow : Window
                 _strings.Get("connection_lost_body"),
                 detail: ex.Message,
                 exitCode: null);
+        }
+    }
+
+    private async void OnUpdateClick(object sender, RoutedEventArgs e)
+    {
+        if (_init is null || !IsUpdate)
+        {
+            return;
+        }
+        if (_init.Update is { UpToDate: true })
+        {
+            Close();
+            return;
+        }
+        // 主程序运行中先提示关闭；关掉后再点即可继续（此处复查，
+        // 不只看 init 时的状态）。
+        if (MainProcessRunning())
+        {
+            var dialog = new ContentDialog
+            {
+                Title = _strings.Get("update_title", _init.App),
+                Content = _strings.Get("update_running", _init.App),
+                CloseButtonText = _strings.Get("close", _init.App),
+                XamlRoot = RootGrid.XamlRoot,
+            };
+            await dialog.ShowAsync();
+            return;
+        }
+
+        _installing = true;
+        LogTextBox.Text = "";
+        ResetProgressDisplay();
+        ShowPage(WizardPage.Progress);
+        StartProgressDisplay();
+        try
+        {
+            await _client!.SendUpdateAsync();
+        }
+        catch (Exception ex)
+        {
+            _installing = false;
+            _finished = true;
+            ShowErrorResult(
+                _strings.Get("connection_lost_title"),
+                _strings.Get("connection_lost_body"),
+                detail: ex.Message,
+                exitCode: null);
+        }
+    }
+
+    /// <summary>主程序是否正从安装目录运行（按进程映像路径比对，
+    /// 查不到的进程跳过，不误拦）。</summary>
+    private bool MainProcessRunning()
+    {
+        var mainExe = _init?.App.MainExe ?? "";
+        var dir = _init?.DefaultDir ?? "";
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            return false;
+        }
+        var target = string.IsNullOrWhiteSpace(mainExe)
+            ? null
+            : Path.GetFullPath(Path.Combine(dir, mainExe));
+        foreach (var process in Process.GetProcesses())
+        {
+            try
+            {
+                if (process.Id == Environment.ProcessId)
+                {
+                    continue;
+                }
+                var image = process.MainModule?.FileName;
+                if (string.IsNullOrWhiteSpace(image))
+                {
+                    continue;
+                }
+                if (target is not null)
+                {
+                    if (string.Equals(Path.GetFullPath(image), target,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                else if (image.StartsWith(
+                             Path.GetFullPath(dir).TrimEnd('\\') + "\\",
+                             StringComparison.OrdinalIgnoreCase) &&
+                         !image.EndsWith("\\uninstall.exe",
+                             StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // 无权限查询的进程跳过。
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+        return false;
+    }
+
+    private async void OnUpdateNotesClick(object sender, RoutedEventArgs e)
+    {
+        var url = _init?.Update?.NotesUrl;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return;
+        }
+        try
+        {
+            await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+        }
+        catch
+        {
+            // 打开失败不挡更新。
         }
     }
 
@@ -1737,7 +1928,8 @@ public sealed partial class MainWindow : Window
         // 默认不勾；错误页不显示。
         LaunchCheckBox.IsChecked = false;
         LaunchCheckBox.Visibility = VisibleIf(
-            success && !string.IsNullOrWhiteSpace(_init?.App.MainExe));
+            success && !IsUninstall && !IsUpdate
+            && !string.IsNullOrWhiteSpace(_init?.App.MainExe));
         FinishButton.Content = success
             ? _strings.Get("finish", _init?.App)
             : _strings.Get("close", _init?.App);

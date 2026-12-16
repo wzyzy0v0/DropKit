@@ -4,13 +4,15 @@
 param(
   [Parameter(Mandatory = $true)][string]$SetupExe,
   [Parameter(Mandatory = $true)][string]$InstallDir,
-  [Parameter(Mandatory = $true)][ValidateSet("winui", "fallback", "uninstall-winui", "uninstall-fallback")][string]$Mode,
+  [Parameter(Mandatory = $true)][ValidateSet("winui", "fallback", "uninstall-winui", "uninstall-fallback", "update-winui", "update-fallback", "existing-winui", "existing-fallback")][string]$Mode,
   [Parameter(Mandatory = $true)][string]$ScreenshotDir,
   [string]$ShotPrefix = "",
   [switch]$KeepUserData,
   # example: 示例配置的一张勾选页（取消说明文档）；
   # variant: 勾选 + 必填文本 + 单选三页；none: 无自定义页。
-  [ValidateSet("example", "variant", "none")][string]$CustomFlow = "example"
+  [ValidateSet("example", "variant", "none")][string]$CustomFlow = "example",
+  [string[]]$ExtraArgs = @(),
+  [string]$RunningProcessName = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,7 +61,7 @@ function Save-Screenshot([string]$Name) {
       [System.Windows.Automation.TreeScope]::Children, $winCond)
     foreach ($win in $wins) {
       $winName = $win.Current.Name
-      if ($winName -match "Hello App|Setup|Uninstall|安装|卸载") {
+      if ($winName -match "Hello App|Setup|Uninstall|Update|安装|卸载|更新") {
         $r = $win.Current.BoundingRectangle
         if ($r.Width -gt 200 -and $r.Height -gt 200) {
           $crop = New-Object System.Drawing.Rectangle(
@@ -288,11 +290,47 @@ function Invoke-CustomPagesFallback {
   }
 }
 
+function Get-Value([string]$Id) {
+  $el = Find-ByAutomationId $Id
+  $pattern = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+    return $pattern.Current.Value
+  }
+  return $el.Current.Name
+}
+
+
+function Invoke-RunningPrompt([string]$UpdateButtonId) {
+  # 主程序运行中点更新应先弹提示关闭；确认提示后杀掉主程序，
+  # 再点更新应能继续。
+  Click-Id $UpdateButtonId "update-running-confirm" 90
+  Start-Sleep -Milliseconds 1200
+  Save-Screenshot "update-running-prompt"
+  $ok = $null
+  foreach ($name in @("OK", "确定")) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+    $ok = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+      [System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($ok) { break }
+  }
+  if (-not $ok) { throw "主程序运行中点更新未出现关闭提示" }
+  Write-Host "运行中提示 OK"
+  Invoke-Element $ok
+  Start-Sleep -Milliseconds 600
+  if ($RunningProcessName) {
+    Get-Process $RunningProcessName -ErrorAction SilentlyContinue |
+      Stop-Process -Force
+    Start-Sleep -Milliseconds 800
+  }
+  Click-Id $UpdateButtonId "update-after-close" 30
+}
+
 # 启动安装包/卸载器。fallback 模式靠环境变量强制（仅测试用，见 docs/前端协议.md）。
 if ($Mode -like "*fallback") { $env:DROPKIT_FORCE_FALLBACK = "1" }
 $consoleBefore = Get-ConsoleWindowIds
 $logPath = Join-Path $ScreenshotDir "gui-$Mode.log"
-$proc = Start-Process -FilePath $SetupExe -PassThru -ArgumentList @("/log=$logPath")
+$proc = Start-Process -FilePath $SetupExe -PassThru -ArgumentList (@("/log=$logPath") + $ExtraArgs)
 $script:installerProc = $proc
 Write-Host "已启动 $SetupExe（PID $($proc.Id)，模式 $Mode）"
 
@@ -331,6 +369,61 @@ try {
     Save-Screenshot "uninstall-progress-2"
     Wait-Enabled "1002" 60 | Out-Null
     Click-Id "1002" "uninstall-done" 60                 # 完成
+  } elseif ($Mode -eq "update-winui") {
+    Start-Sleep -Milliseconds 1500
+    Assert-NoNewConsole $consoleBefore "update-confirm"
+    if ($RunningProcessName) {
+      Invoke-RunningPrompt "UpdateButton"
+    } else {
+      Click-Id "UpdateButton" "update-confirm" 90
+    }
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "update-progress"
+    Wait-Enabled "FinishButton" 60 | Out-Null
+    Click-Id "FinishButton" "update-done" 60
+  } elseif ($Mode -eq "update-fallback") {
+    Start-Sleep -Milliseconds 1500
+    Assert-NoNewConsole $consoleBefore "update-confirm"
+    if ($RunningProcessName) {
+      Invoke-RunningPrompt "1002"
+    } else {
+      Click-Id "1002" "update-confirm" 90
+    }
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "update-progress"
+    Wait-Enabled "1002" 60 | Out-Null
+    Click-Id "1002" "update-done" 60
+  } elseif ($Mode -eq "existing-winui") {
+    # 无许可/自定义页的包：欢迎 -> 组件 -> 目录，目录应自动定位旧位置
+    Start-Sleep -Milliseconds 1000
+    Click-Id "NextButton" "existing-welcome" 90
+    Click-Id "NextButton" "existing-components"
+    $dirValue = Get-Value "DirTextBox"
+    Save-Screenshot "existing-dir"
+    if ($dirValue -ne $InstallDir) {
+      throw "目录页未自动定位旧安装位置: 期望 $InstallDir，实际 $dirValue"
+    }
+    Write-Host "自动定位旧安装位置 OK: $dirValue"
+    Invoke-Element (Find-ByAutomationId "InstallButton")
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "existing-progress"
+    Wait-Enabled "FinishButton" 60 | Out-Null
+    Click-Id "FinishButton" "existing-done" 60
+  } elseif ($Mode -eq "existing-fallback") {
+    Start-Sleep -Milliseconds 1000
+    Click-Id "1002" "existing-welcome" 90
+    Click-Id "1002" "existing-components"
+    $dirValue = Get-Value "1005"
+    Save-Screenshot "existing-dir"
+    if ($dirValue -ne $InstallDir) {
+      throw "回退向导目录页未自动定位旧安装位置: 期望 $InstallDir，实际 $dirValue"
+    }
+    Write-Host "回退向导自动定位旧安装位置 OK: $dirValue"
+    Invoke-Element (Find-ByAutomationId "1002")
+    Start-Sleep -Milliseconds 1500
+    Save-Screenshot "existing-progress"
+    Wait-Enabled "1002" 60 | Out-Null
+    Click-Id "1002" "existing-done" 60
   } elseif ($Mode -eq "winui") {
     Start-Sleep -Milliseconds 1000
     Assert-NoNewConsole $consoleBefore "welcome"

@@ -725,9 +725,78 @@ pub fn replace_pe_icon(stub: &[u8], ico: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Minimal PE32+ stub with a resource section, for tests that
+/// pack with an icon (icon replacement needs a real PE).
+#[doc(hidden)]
+/// Minimal PE32+ with one .text and a trailing .rsrc holding an
+/// old icon plus a version resource that must survive.
+pub fn minimal_stub_pe() -> Vec<u8> {
+    let resources = vec![
+        Resource {
+            type_name: ResName::Id(RT_ICON),
+            name: ResName::Id(1),
+            lang: ResName::Id(ICON_LANG),
+            codepage: 0,
+            data: vec![0xAA; 24],
+        },
+        Resource {
+            type_name: ResName::Id(RT_GROUP_ICON),
+            name: ResName::Id(1),
+            lang: ResName::Id(ICON_LANG),
+            codepage: 0,
+            data: vec![0xBB; 20],
+        },
+        Resource {
+            type_name: ResName::Id(16), // RT_VERSION
+            name: ResName::Id(1),
+            lang: ResName::Id(ICON_LANG),
+            codepage: 0,
+            data: b"version-info".to_vec(),
+        },
+    ];
+    let rsrc = build_resource_section(&resources, 0x2000);
+    let rsrc_raw = align_up(rsrc.len() as u32, 0x200);
+    let mut pe = vec![0u8; 0x400 + 0x200 + rsrc_raw as usize];
+    pe[0..2].copy_from_slice(b"MZ");
+    put_u32(&mut pe, 0x3c, 0x80);
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    put_u16(&mut pe, coff, 0x8664);
+    put_u16(&mut pe, coff + 2, 2); // sections
+    put_u16(&mut pe, coff + 16, 240); // optional header size
+    let optional = coff + 20;
+    put_u16(&mut pe, optional, 0x20b);
+    put_u32(&mut pe, optional + 32, 0x1000); // section alignment
+    put_u32(&mut pe, optional + 36, 0x200); // file alignment
+    put_u32(&mut pe, optional + 56, 0x8000); // size of image
+    put_u32(&mut pe, optional + 108, 16); // number of dirs
+    let dirs = optional + 112;
+    put_u32(&mut pe, dirs + 2 * 8, 0x2000);
+    put_u32(&mut pe, dirs + 2 * 8 + 4, rsrc.len() as u32);
+    let table = optional + 240;
+    // .text at RVA 0x1000, raw 0x400..0x600
+    pe[table..table + 5].copy_from_slice(b".text");
+    put_u32(&mut pe, table + 8, 0x100);
+    put_u32(&mut pe, table + 12, 0x1000);
+    put_u32(&mut pe, table + 16, 0x200);
+    put_u32(&mut pe, table + 20, 0x400);
+    // .rsrc at RVA 0x2000, raw 0x600..
+    pe[table + 40..table + 45].copy_from_slice(b".rsrc");
+    put_u32(&mut pe, table + 40 + 8, rsrc.len() as u32);
+    put_u32(&mut pe, table + 40 + 12, 0x2000);
+    put_u32(&mut pe, table + 40 + 16, rsrc_raw);
+    put_u32(&mut pe, table + 40 + 20, 0x600);
+    pe[0x600..0x600 + rsrc.len()].copy_from_slice(&rsrc);
+    pe
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_pe() -> Vec<u8> {
+        minimal_stub_pe()
+    }
 
     fn make_ico(color: u8) -> Vec<u8> {
         // Two PNG-ish images (content is opaque to the rewriter).
@@ -752,68 +821,6 @@ mod tests {
         ico.extend_from_slice(&img1);
         ico.extend_from_slice(&img2);
         ico
-    }
-
-    /// Minimal PE32+ with one .text and a trailing .rsrc holding an
-    /// old icon plus a version resource that must survive.
-    fn make_pe() -> Vec<u8> {
-        let resources = vec![
-            Resource {
-                type_name: ResName::Id(RT_ICON),
-                name: ResName::Id(1),
-                lang: ResName::Id(ICON_LANG),
-                codepage: 0,
-                data: vec![0xAA; 24],
-            },
-            Resource {
-                type_name: ResName::Id(RT_GROUP_ICON),
-                name: ResName::Id(1),
-                lang: ResName::Id(ICON_LANG),
-                codepage: 0,
-                data: vec![0xBB; 20],
-            },
-            Resource {
-                type_name: ResName::Id(16), // RT_VERSION
-                name: ResName::Id(1),
-                lang: ResName::Id(ICON_LANG),
-                codepage: 0,
-                data: b"version-info".to_vec(),
-            },
-        ];
-        let rsrc = build_resource_section(&resources, 0x2000);
-        let rsrc_raw = align_up(rsrc.len() as u32, 0x200);
-        let mut pe = vec![0u8; 0x400 + 0x200 + rsrc_raw as usize];
-        pe[0..2].copy_from_slice(b"MZ");
-        put_u32(&mut pe, 0x3c, 0x80);
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let coff = 0x84;
-        put_u16(&mut pe, coff, 0x8664);
-        put_u16(&mut pe, coff + 2, 2); // sections
-        put_u16(&mut pe, coff + 16, 240); // optional header size
-        let optional = coff + 20;
-        put_u16(&mut pe, optional, 0x20b);
-        put_u32(&mut pe, optional + 32, 0x1000); // section alignment
-        put_u32(&mut pe, optional + 36, 0x200); // file alignment
-        put_u32(&mut pe, optional + 56, 0x3000); // size of image
-        put_u32(&mut pe, optional + 108, 16); // number of dirs
-        let dirs = optional + 112;
-        put_u32(&mut pe, dirs + 2 * 8, 0x2000);
-        put_u32(&mut pe, dirs + 2 * 8 + 4, rsrc.len() as u32);
-        let table = optional + 240;
-        // .text at RVA 0x1000, raw 0x400..0x600
-        pe[table..table + 5].copy_from_slice(b".text");
-        put_u32(&mut pe, table + 8, 0x100);
-        put_u32(&mut pe, table + 12, 0x1000);
-        put_u32(&mut pe, table + 16, 0x200);
-        put_u32(&mut pe, table + 20, 0x400);
-        // .rsrc at RVA 0x2000, raw 0x600..
-        pe[table + 40..table + 45].copy_from_slice(b".rsrc");
-        put_u32(&mut pe, table + 40 + 8, rsrc.len() as u32);
-        put_u32(&mut pe, table + 40 + 12, 0x2000);
-        put_u32(&mut pe, table + 40 + 16, rsrc_raw);
-        put_u32(&mut pe, table + 40 + 20, 0x600);
-        pe[0x600..0x600 + rsrc.len()].copy_from_slice(&rsrc);
-        pe
     }
 
     #[test]

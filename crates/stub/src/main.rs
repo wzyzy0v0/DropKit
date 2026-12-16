@@ -47,6 +47,8 @@ use engine::{
     run_cleanup, uninstall, Error, ExitCode, InstallOptions, InstallerArgs, Package, Platform,
     UiMode, HELP,
 };
+#[cfg(windows)]
+use engine::{check_update_with_timeout, detect_existing_install, main_process_running};
 
 /// Attach to the parent process console for CLI output. No-op when
 /// stdout is already a valid handle (terminal inherited it, or it is
@@ -149,7 +151,7 @@ fn main() -> ProcExit {
         return ProcExit::from(ExitCode::InvalidArgs as u8);
     }
 
-    if !args.silent && !args.update {
+    if !args.silent {
         // Graphical path candidate (install, or uninstall wizard when
         // /uninstall came from Settings / uninstall.exe double-click).
         // The manifest decides: `[ui] mode = "none"` means console.
@@ -193,8 +195,61 @@ fn main() -> ProcExit {
                                     return run_console(&args, platform.as_ref());
                                 }
                             }
+                        } else if args.update {
+                            // Explicit GUI update: check the feed
+                            // first; a failed check is reported on
+                            // the console with its exit code, an
+                            // up-to-date install still opens the
+                            // wizard saying so.
+                            match gui_update_mode(&args, &package, platform.as_ref(), false) {
+                                Ok(mode) => mode,
+                                Err(e) => {
+                                    attach_parent_console();
+                                    eprintln!("error: {e}");
+                                    std::process::exit(e.exit_code() as i32);
+                                }
+                            }
                         } else {
-                            coordinator::GuiMode::Install
+                            // Existing install: locate it (registry
+                            // InstallLocation, then default dir) so
+                            // the wizard defaults to the old
+                            // directory, and offer a feed update
+                            // in the wizard when one is newer.
+                            // The opportunistic check is time-boxed
+                            // and never blocks the install wizard.
+                            let spec = &package.manifest.spec;
+                            let existing = match &args.dir {
+                                Some(dir) => InstalledState::load(dir)
+                                    .filter(|state| state.app_id == spec.app.id)
+                                    .map(|state| engine::ExistingInstall {
+                                        dir: dir.clone(),
+                                        version: state.version,
+                                    }),
+                                None => detect_existing_install(spec, platform.as_ref()),
+                            };
+                            let mut mode = coordinator::GuiMode::Install {
+                                existing_version: existing.as_ref().map(|e| e.version.clone()),
+                            };
+                            if existing.is_some()
+                                && spec
+                                    .update
+                                    .as_ref()
+                                    .map(|u| u.enabled && u.feed_url.is_some())
+                                    .unwrap_or(false)
+                            {
+                                if let Ok(update_mode) =
+                                    gui_update_mode(&args, &package, platform.as_ref(), true)
+                                {
+                                    if matches!(
+                                        &update_mode,
+                                        coordinator::GuiMode::Update { update, .. }
+                                            if update.new_version != update.installed_version
+                                    ) {
+                                        mode = update_mode;
+                                    }
+                                }
+                            }
+                            mode
                         };
                         let code = coordinator::run_gui(package, platform.as_ref(), &args, mode);
                         std::process::exit(code);
@@ -297,6 +352,52 @@ fn relocate_gui_uninstall(args: &InstallerArgs, dir: &std::path::Path) -> Option
 /// Install directory for update modes: explicit /dir, the folder
 /// this exe lives in when it is the installed uninstall.exe, or the
 /// package's default install directory.
+/// Build the GUI update mode: locate the install, check the feed
+/// (time-boxed when `opportunistic`, i.e. the wizard-open check),
+/// and package the offer for the wizard.
+#[cfg(windows)]
+fn gui_update_mode(
+    args: &InstallerArgs,
+    package: &Package,
+    platform: &dyn Platform,
+    opportunistic: bool,
+) -> engine::Result<coordinator::GuiMode> {
+    let spec = &package.manifest.spec;
+    let exe = std::env::current_exe().ok();
+    let dir = update_install_dir(args, spec, platform, exe.as_deref());
+    let state = InstalledState::load(&dir).ok_or_else(|| {
+        Error::InvalidArgs(format!(
+            "no DropKit install found at {} (missing .dropkit/state.json)",
+            dir.display()
+        ))
+    })?;
+    let mut log = |_: &str| {};
+    let check = if opportunistic {
+        check_update_with_timeout(spec, &dir, args.feed.as_deref(), 6, &mut log)?
+    } else {
+        check_update(spec, &dir, args.feed.as_deref(), &mut log)?
+    };
+    let (new_version, notes_url) = match &check.available {
+        Some(release) => (
+            release.version.clone(),
+            release.notes_url.clone().unwrap_or_default(),
+        ),
+        None => (state.version.clone(), String::new()),
+    };
+    let running_app = main_process_running(&dir, spec.app.main_exe.as_deref());
+    Ok(coordinator::GuiMode::Update {
+        dir,
+        state: state.clone(),
+        feed: args.feed.clone(),
+        update: engine::protocol::InitUpdate {
+            installed_version: state.version.clone(),
+            new_version,
+            notes_url,
+            running_app,
+        },
+    })
+}
+
 fn update_install_dir(
     args: &InstallerArgs,
     spec: &engine::InstallerSpec,
@@ -313,6 +414,8 @@ fn update_install_dir(
             }
         }
     }
+    // Existing install location (registry, then default dir),
+    // so /update finds a non-default install on its own.
     resolve_install_dir(spec, platform, None)
 }
 

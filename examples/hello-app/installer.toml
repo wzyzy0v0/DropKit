@@ -23,10 +23,13 @@ install_dir = "{ProgramFiles}\\Hello App"
 # 主程序相对安装目录的路径。示例应用只有一个文本文件，所以写它；
 # 真实应用这里写自己的 exe，比如 "HelloApp.exe"。
 main_exe = "hello.txt"
-# 应用图标（.ico / .png，相对本配置文件）：安装器与卸载器的文件图标、
-# 向导窗口与任务栏图标、卸载列表图标都用它。.ico 还会替换安装器本体的
-# PE 图标资源；.png 只用于向导界面与卸载列表。
+# 软件图标（.ico / .png，相对本配置文件）：欢迎页原样显示（取最大帧
+# 高清渲染），向导窗口、任务栏与卸载列表图标也用它。安装器文件图标
+# 默认在它右下角加下载角标、卸载器加垃圾桶角标；如需自定义文件图标，
+# 另配 installer_icon / uninstaller_icon（原样使用，不加角标）。
 icon = "hello.ico"
+# installer_icon = "setup.ico"
+# uninstaller_icon = "uninstall.ico"
 
 # 组件：用户安装时可以勾选，静默安装用 /components=docs 这种参数选。
 # required = true 的组件不许取消，始终会装。

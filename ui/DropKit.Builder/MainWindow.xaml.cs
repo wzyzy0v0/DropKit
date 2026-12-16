@@ -43,6 +43,10 @@ public sealed partial class MainWindow : Window
     private readonly List<FileItem> _files = new();
     private string? _configDir;
 
+    /// <summary>打开的原配置全文。重新保存时未建模段落
+    /// （[[ui.pages]] 等）经 ConfigPreserve 逐字保留。</summary>
+    private string? _originalToml;
+
     public MainWindow(BuilderOptions options)
     {
         _options = options;
@@ -201,6 +205,10 @@ public sealed partial class MainWindow : Window
             }
         };
         BuildButton.Click += async (_, _) => await BuildAsync(null);
+        InstallerIconBox.IsEnabled = false;
+        InstallerIconBrowseButton.IsEnabled = false;
+        UninstallerIconBox.IsEnabled = false;
+        UninstallerIconBrowseButton.IsEnabled = false;
         WirePresetsAndBrowse();
     }
 
@@ -272,6 +280,44 @@ public sealed partial class MainWindow : Window
                 IconBox.Text = path;
                 RefreshPreview();
             }
+        };
+        InstallerIconBrowseButton.Click += async (_, _) =>
+        {
+            var path = await PickFileAsync(".ico", ".png");
+            if (path is not null)
+            {
+                InstallerIconBox.Text = path;
+                InstallerIconPresetBox.SelectedIndex = 1;
+            }
+        };
+        UninstallerIconBrowseButton.Click += async (_, _) =>
+        {
+            var path = await PickFileAsync(".ico", ".png");
+            if (path is not null)
+            {
+                UninstallerIconBox.Text = path;
+                UninstallerIconPresetBox.SelectedIndex = 1;
+            }
+        };
+        InstallerIconPresetBox.SelectionChanged += (_, _) =>
+        {
+            if (InstallerIconPresetBox.SelectedIndex == 0)
+            {
+                InstallerIconBox.Text = "";
+            }
+            InstallerIconBox.IsEnabled = InstallerIconPresetBox.SelectedIndex == 1;
+            InstallerIconBrowseButton.IsEnabled =
+                InstallerIconPresetBox.SelectedIndex == 1;
+        };
+        UninstallerIconPresetBox.SelectionChanged += (_, _) =>
+        {
+            if (UninstallerIconPresetBox.SelectedIndex == 0)
+            {
+                UninstallerIconBox.Text = "";
+            }
+            UninstallerIconBox.IsEnabled = UninstallerIconPresetBox.SelectedIndex == 1;
+            UninstallerIconBrowseButton.IsEnabled =
+                UninstallerIconPresetBox.SelectedIndex == 1;
         };
         LicenseBrowseButton.Click += async (_, _) =>
         {
@@ -563,6 +609,14 @@ public sealed partial class MainWindow : Window
         {
             sb.AppendLine($"icon = {Q(Rel(IconBox.Text.Trim()))}");
         }
+        if (!string.IsNullOrWhiteSpace(InstallerIconBox.Text))
+        {
+            sb.AppendLine($"installer_icon = {Q(Rel(InstallerIconBox.Text.Trim()))}");
+        }
+        if (!string.IsNullOrWhiteSpace(UninstallerIconBox.Text))
+        {
+            sb.AppendLine($"uninstaller_icon = {Q(Rel(UninstallerIconBox.Text.Trim()))}");
+        }
         sb.AppendLine();
         sb.AppendLine("[[components]]");
         sb.AppendLine("id = \"core\"");
@@ -662,7 +716,8 @@ public sealed partial class MainWindow : Window
         {
             sb.AppendLine($"license = {Q(Rel(LicenseBox.Text.Trim()))}");
         }
-        return sb.ToString();
+        // 未建模段落（[[ui.pages]] 等）往返保存逐字保留。
+        return ConfigPreserve.Merge(sb.ToString(), _originalToml);
     }
 
     private async Task LoadConfigAsync(string path, string? buildOutput)
@@ -670,6 +725,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var text = await File.ReadAllTextAsync(path);
+            _originalToml = text;
             _configDir = Path.GetDirectoryName(Path.GetFullPath(path));
             string Get(string key)
             {
@@ -684,6 +740,12 @@ public sealed partial class MainWindow : Window
             MainExeBox.Text = Get("main_exe");
             LicenseBox.Text = Get("license");
             IconBox.Text = Get("icon");
+            InstallerIconBox.Text = Get("installer_icon");
+            InstallerIconPresetBox.SelectedIndex =
+                InstallerIconBox.Text.Length > 0 ? 1 : 0;
+            UninstallerIconBox.Text = Get("uninstaller_icon");
+            UninstallerIconPresetBox.SelectedIndex =
+                UninstallerIconBox.Text.Length > 0 ? 1 : 0;
             DesktopShortcutCheck.IsChecked = text.Contains("location = \"desktop\"");
             StartMenuShortcutCheck.IsChecked = text.Contains("location = \"start_menu\"");
             AutostartCheck.IsChecked =

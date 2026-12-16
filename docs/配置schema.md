@@ -20,7 +20,9 @@
 | `id` | string | 是 | 应用唯一标识，建议反域名写法，如 `com.example.hello-app`。用来定位已装版本和卸载登记，发布后不要改，改了会被当成另一个应用 |
 | `install_dir` | string | 否 | 默认安装目录，支持 `{ProgramFiles}` 占位。缺省为 `{ProgramFiles}\<app name>`。用户用 `/dir=` 可以覆盖 |
 | `main_exe` | string | 否 | 主程序相对安装目录的路径，如 `HelloApp.exe`。快捷方式和自启动没写 target 时可以参照它 |
-| `icon` | string | 否 | 应用图标文件，`.ico` 或 `.png`，相对配置文件目录。打包时读入安装包：向导窗口与任务栏图标、头部图、卸载登记 `DisplayIcon` 都用它，图标文件装到 `<安装目录>\.dropkit\app.ico`（或 `app.png`）。`.ico` 还会在打包时替换安装器本体的 PE 图标资源，Setup.exe 与 uninstall.exe 的文件图标随之生效；`.png` 只用于向导界面与卸载列表，文件图标不变。图形打包器的图标字段写的是这一项；旧配置写在 `[extensions] icon` 的也认 |
+| `icon` | string | 否 | 应用图标文件，`.ico` 或 `.png`，相对配置文件目录。打包时读入安装包：向导窗口与任务栏图标、头部图、卸载登记 `DisplayIcon` 都用它，图标文件装到 `<安装目录>\.dropkit\app.ico`（或 `app.png`）。欢迎页大图标取最大帧按显示尺寸与 DPI 渲染、原样无角标。Setup.exe 文件图标默认由它合成：右下角加下载线性角标（箭头入托盘）；uninstall.exe 同理加垃圾桶角标；角标为等粗圆头线条、无底无阴影，颜色按图标底色适配。图形打包器的软件图标字段写的是这一项；旧配置写在 `[extensions] icon` 的也认 |
+| `installer_icon` | string | 否 | 自定义安装器文件图标（`.ico` / `.png`），原样使用、不加角标；缺省由 `icon` 合成下载角标 |
+| `uninstaller_icon` | string | 否 | 自定义卸载器文件图标（`.ico` / `.png`），原样使用、不加角标；缺省由 `icon` 合成垃圾桶角标 |
 
 ## [[files]] 要装的文件
 
@@ -177,7 +179,9 @@ dropkit feed installer.toml --out feed.json --base-url https://example.com/my-ap
 .\HelloSetup.exe /update /feed=D:\mirror\feed.json   # 临时换 feed 源
 ```
 
-更新只下载与已安装 `state.json` 哈希对比有改动或新增的文件，逐文件验 sha256（验不过整单中止、安装原样不动），然后走 journal 事务应用：写改动、删已移除文件、同步 `state.json` 与卸载登记版本，失败全量回滚。没有新版时 `/update` 直接成功退出。图形向导不主动弹更新提示，更新入口就是上面的参数。
+更新只下载与已安装 `state.json` 哈希对比有改动或新增的文件；大文件进一步按 256 KiB 块级差分，只下载与已安装副本不同的块（feed 的 `chunks` 块哈希由 `dropkit feed` 自动生成，HTTPS 用 Range 请求、本地源定位读），逐块与整文件验 sha256（验不过整单中止、安装原样不动），然后走 journal 事务应用：写改动、删已移除文件、同步 `state.json` 与卸载登记版本，失败全量回滚。没有新版时 `/update` 直接成功退出。feed 向后兼容：旧 feed 无 `chunks` 时整文件下载，旧客户端读新 feed 忽略 `chunks` 整文件下载；`notes_url` 为更新说明链接（`dropkit feed --notes-url` 写入）。
+
+图形向导内更新：已有安装时打开安装器会自动限时检查 feed，发现新版进入更新向导（显示已安装/新版本、查看更新说明、一键更新带进度）；`/update` 非静默同样进向导，主程序运行中先提示关闭。静默参数行为不变。另：安装时自动检测已有安装位置（卸载登记 `InstallLocation`，校验状态文件），目录页默认填旧目录、显示已安装版本，静默升级无 `/dir` 沿用旧目录；降级默认拒绝不变。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -280,7 +284,7 @@ license = "license.txt"
 - `[[files]]` 的 `component` 如果写了，必须能在 `[[components]]` 里找到对应 id；组件 id 不许重复。
 - `required = true` 的组件，其 `default` 视为始终勾选；安装时 `/components=` 传了不存在的组件 id 直接报错（退出码 2），不许默默忽略。`depends_on` 引用的 id 必须存在、不许自依赖、不许循环；`condition` 只接受 `arch=...` / `os=...` 形式。
 - `schema_version` 高于工具支持版本报错；`[ui] mode` 只接受 `auto` / `fallback` / `none`；`[ui] license` 必须是安全的相对路径且文件存在；`[update] feed_url` 必须是 `https://` 开头。
-- `[app] icon` 必须是安全的相对路径、`.ico` 或 `.png`，文件存在且格式可解析（`.ico` 目录与图片范围、`.png` 签名），大小上限 2 MiB。`.ico` 打包时还要能替换 stub 的 PE 图标资源：stub 必须是带资源节的 PE、无签名与 overlay，图标须装得进资源节的虚拟地址空间，否则打包报错，不静默跳过。
+- `[app] icon` / `installer_icon` / `uninstaller_icon` 必须是安全的相对路径、`.ico` 或 `.png`，文件存在且可真正解码，大小上限 2 MiB。带图标打包时要替换 stub 的 PE 图标资源：stub 必须是带资源节的 PE、无签名与 overlay，图标须装得进资源节的虚拟地址空间，否则打包报错，不静默跳过。
 - `[[ui.pages]]` 页 `id` 不许重复；`info`/`text` 页不许声明选项，`checkbox`/`radio` 页至少一个选项；选项 `component` 必须指向已声明组件；`radio` 的 `default` 必须是其选项之一、默认选项最多一个。
 - `[[shortcuts]]` 的 `location` 只接受 `desktop` 或 `start_menu`；`target` 必须是相对路径。
 - `[[associations]]` 的 `extension` 必须以点开头、只含字母数字；`prog_id` 非空。同一扩展名不许重复声明。

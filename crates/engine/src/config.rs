@@ -258,13 +258,25 @@ pub struct App {
     /// Main executable relative to the install dir, if any.
     #[serde(default)]
     pub main_exe: Option<String>,
-    /// Application icon file (`.ico` or `.png`), relative to the
-    /// config file. Embedded in the package: an `.ico` also
-    /// replaces the stub PE icon resources at pack time, so the
-    /// setup/uninstaller file icon, wizard window/taskbar icon and
-    /// the uninstall list `DisplayIcon` all show it.
+    /// Application (software) icon file (`.ico` or `.png`),
+    /// relative to the config file. Embedded in the package as
+    /// uploaded: the wizard header/welcome icon and the uninstall
+    /// list `DisplayIcon` show it unchanged. The setup and
+    /// uninstaller file icons are synthesized from it with a
+    /// corner badge (download arrow / close cross) unless
+    /// `installer_icon` / `uninstaller_icon` override them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Custom setup file icon (`.ico` or `.png`), used as-is with
+    /// no badge. Absent: synthesized from `icon` with a download
+    /// badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_icon: Option<String>,
+    /// Custom uninstaller file icon (`.ico` or `.png`), used
+    /// as-is with no badge. Absent: synthesized from `icon` with
+    /// a close badge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstaller_icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -683,12 +695,19 @@ impl InstallerSpec {
                 ));
             }
         }
-        if let Some(icon) = self.app_icon_path() {
-            let lower = icon.to_lowercase();
-            if !is_safe_relative(icon) || !(lower.ends_with(".ico") || lower.ends_with(".png")) {
-                errs.push(format!(
-                    "app.icon '{icon}' must be a safe relative .ico or .png path (relative to the config file)"
-                ));
+        for (field, icon) in [
+            ("app.icon", self.app_icon_path()),
+            ("app.installer_icon", self.app.installer_icon.as_deref()),
+            ("app.uninstaller_icon", self.app.uninstaller_icon.as_deref()),
+        ] {
+            if let Some(icon) = icon {
+                let lower = icon.to_lowercase();
+                if !is_safe_relative(icon) || !(lower.ends_with(".ico") || lower.ends_with(".png"))
+                {
+                    errs.push(format!(
+                        "{field} '{icon}' must be a safe relative .ico or .png path (relative to the config file)"
+                    ));
+                }
             }
         }
         if self.ui.pages.len() > 16 {
