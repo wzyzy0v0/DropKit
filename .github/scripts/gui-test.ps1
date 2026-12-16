@@ -397,6 +397,8 @@ try {
     # 无许可/自定义页的包：欢迎 -> 组件 -> 目录，目录应自动定位旧位置
     Start-Sleep -Milliseconds 1000
     Click-Id "NextButton" "existing-welcome" 90
+    Assert-AgreeGate "AgreeCheckBox" "NextButton"
+    Click-Id "NextButton" "existing-license"
     Click-Id "NextButton" "existing-components"
     $dirValue = Get-Value "DirTextBox"
     Save-Screenshot "existing-dir"
@@ -412,6 +414,8 @@ try {
   } elseif ($Mode -eq "existing-fallback") {
     Start-Sleep -Milliseconds 1000
     Click-Id "1002" "existing-welcome" 90
+    Assert-AgreeGate "1079" "1002"
+    Click-Id "1002" "existing-license"
     Click-Id "1002" "existing-components"
     $dirValue = Get-Value "1005"
     Save-Screenshot "existing-dir"
