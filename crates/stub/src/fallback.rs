@@ -3158,8 +3158,8 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
                     hbmColor: color,
                 };
                 let icon = CreateIconIndirect(&info).unwrap_or_default();
-                let _ = DeleteObject(color.into());
-                let _ = DeleteObject(mask.into());
+                let _ = DeleteObject(color);
+                let _ = DeleteObject(mask);
                 icon
             }
         };

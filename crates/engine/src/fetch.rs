@@ -279,6 +279,7 @@ mod tests {
         let src = dir.join("a.txt");
         std::fs::write(&src, b"data").unwrap();
         assert_eq!(fetch_bytes(&src.to_string_lossy()).unwrap(), b"data");
+        #[cfg(not(windows))]
         let file_url = format!("file://{}", src.to_string_lossy().replace('\\', "/"));
         // POSIX: file:///tmp/... ; the helper strips one slash.
         #[cfg(not(windows))]
