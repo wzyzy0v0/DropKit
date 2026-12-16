@@ -310,8 +310,12 @@ function Click-UpdateButtonWinUI([string]$Shot) {
     [System.Windows.Automation.TreeScope]::Descendants, $cond)
   if (-not $el) {
     foreach ($name in @("Update now", "立即更新", "Finish", "完成")) {
-      $nameCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+      $nameCond = New-Object System.Windows.Automation.AndCondition(
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::NameProperty, $name)),
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Button)))
       $el = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
         [System.Windows.Automation.TreeScope]::Descendants, $nameCond)
       if ($el) { break }
@@ -416,8 +420,12 @@ try {
     $finish = $null
     while ((Get-Date) -lt $deadline -and -not $finish) {
       foreach ($name in @("Finish", "完成")) {
-        $nameCond = New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+        $nameCond = New-Object System.Windows.Automation.AndCondition(
+          (New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $name)),
+          (New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)))
         $candidate = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
           [System.Windows.Automation.TreeScope]::Descendants, $nameCond)
         if ($candidate -and $candidate.Current.IsEnabled) { $finish = $candidate; break }
