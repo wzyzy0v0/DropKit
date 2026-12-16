@@ -1193,6 +1193,8 @@ jobs:
           if ((State-Version $oldDir) -ne "6.0.0") { throw "运行中提示后更新版本不对" }
 
           # 旧 feed 兼容：剥掉 chunks 后整文件更新仍成功
+          $big[3000000] = $big[3000000] -bxor 0xFF
+          [System.IO.File]::WriteAllBytes((Join-Path $src "big.bin"), $big)
           Set-Content (Join-Path $src "hello.txt") "v7"
           Write-Config "7.0.0"
           $feedDir7 = Join-Path $root "feed7"
