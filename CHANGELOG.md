@@ -1,5 +1,9 @@
 # 更新说明
 
+## v0.1.1（2026-12-16）
+
+- 发布资产自签：`HelloSetup.exe`、`dropkit.exe` 与图形打包器 `DropKit.Builder.exe` 使用自签证书（CN=wzyzy0v0 (self-signed)，CI 内生成、私钥不入仓库）做 Authenticode 签名；自签证书不受 Windows 信任，SmartScreen 仍可能提示。打包器压缩包内的安装器本体 `dropkit-stub.exe` 保持未签名，供打包使用。
+
 ## v0.1.0（2026-12-16）
 
 - 增量更新：配置 `[update]` feed，`dropkit feed` 生成清单；安装包 `/check-update` 查新版、`/update` 只下载与已安装哈希对比有改动的文件，逐文件验 SHA-256 后事务应用（删已移除文件、同步状态与卸载登记版本），失败回滚。feed 与文件支持 https、file 与本地路径。

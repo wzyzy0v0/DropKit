@@ -37,12 +37,14 @@
 
 ## 下载安装
 
-[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.1.0 正式资产：
+[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.1.1 正式资产：
 
-- `DropKit-Builder-v0.1.0-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
+- `DropKit-Builder-v0.1.1-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
 - `dropkit.exe`：打包命令行工具，配合安装器本体 `dropkit-stub.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
 - `HelloSetup.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
 - `SHA256SUMS`：以上资产的 SHA-256 校验值。
+
+以上可执行文件使用自签证书（CN=wzyzy0v0 (self-signed)）做 Authenticode 签名。自签证书不受 Windows 信任，SmartScreen 仍可能提示，签名只表明文件自发布后未被改动；可用 SHA256SUMS 核对下载文件。
 
 
 卸载可从 Windows 设置的「已安装的应用」进入，也可直接运行安装目录下的 `uninstall.exe`，确认页可勾选保留安装目录中的用户文件。
@@ -80,7 +82,7 @@
 - 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。
 - 依赖项安装前真检测：Windows App Runtime、.NET、WebView2、VC++ 运行库与自定义注册表/文件规则；缺失时可下载补装（验 SHA-256 后静默运行）、停下报错或警告继续，配置 `[[dependencies]]`。
 - 增量更新：`dropkit feed` 生成更新清单并与文件一起发布，已安装应用 `/check-update` 查新版、`/update` 只下载改动文件（逐文件验 SHA-256），事务应用、失败回滚，卸载登记版本同步。
-- 代码签名：打包后调用外部 signtool 给整个安装包做 Authenticode 签名（证书自备，配置 `[signing]` 或打包参数/环境变量），签名包安装卸载与未签名一致。
+- 代码签名：打包后调用外部 signtool 给整个安装包做 Authenticode 签名（证书自备，配置 `[signing]` 或打包参数/环境变量），签名包安装卸载与未签名一致。本仓库 Release 资产为自签证书签名，非受信任证书。
 
 ### 还没做的（规划中）
 
