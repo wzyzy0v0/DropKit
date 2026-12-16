@@ -48,7 +48,7 @@ use engine::{
     UninstallOptions, UpdateOptions, HELP,
 };
 #[cfg(windows)]
-use engine::{check_update_with_timeout, detect_existing_install, main_process_running};
+use engine::{check_update, check_update_with_timeout, detect_existing_install, main_process_running};
 
 /// Attach to the parent process console for CLI output. No-op when
 /// stdout is already a valid handle (terminal inherited it, or it is

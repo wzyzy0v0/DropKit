@@ -29,7 +29,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
-use crate::fallback::{run_wizard, system_lang, WizardData, WizardMode, WizardRequest};
+use crate::fallback::{run_wizard, WizardData, WizardMode, WizardRequest};
 use crate::pipe::{PipeConn, PipeError};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(8);

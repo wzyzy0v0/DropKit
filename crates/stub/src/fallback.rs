@@ -2613,7 +2613,7 @@ fn create_controls(state: &mut State) {
 fn layout_footer(state: &State, page: Page) {
     let items: &[(i32, i32)] = match page {
         Page::Welcome => &[(IDC_CANCEL, CANCEL_W), (IDC_NEXT, PRIMARY_W)],
-        Page::License | Page::Components | Page::Custom | Page::Directory => &[
+        Page::License | Page::Scope | Page::Components | Page::Custom | Page::Directory => &[
             (IDC_CANCEL, CANCEL_W),
             (IDC_BACK, SECONDARY_W),
             (IDC_NEXT, PRIMARY_W),
