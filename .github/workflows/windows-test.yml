@@ -1123,6 +1123,122 @@ jobs:
           if (Test-Path (Join-Path $dir "app.txt")) { throw "坏哈希时不应安装文件" }
           Write-Host "坏哈希不运行 OK"
 
+      - name: HTTPS 真下载（增量更新与依赖补装走 raw.githubusercontent.com）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run-Setup3([string]$Exe, [string[]]$SetupArgs) {
+            $outFile = Join-Path $env:RUNNER_TEMP "https-stdout.txt"
+            $errFile = Join-Path $env:RUNNER_TEMP "https-stderr.txt"
+            $p = Start-Process $Exe -Wait -PassThru -ArgumentList $SetupArgs `
+              -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = ""
+            if (Test-Path $outFile) { $text += Get-Content $outFile -Raw }
+            if (Test-Path $errFile) { $text += Get-Content $errFile -Raw }
+            return @{ Code = $p.ExitCode; Text = $text }
+          }
+          $base = "https://raw.githubusercontent.com/wzyzy0v0/DropKit/${{ github.sha }}/tests/https"
+          $root = Join-Path $env:RUNNER_TEMP "dropkit-https-test"
+          $src = Join-Path $root "src"
+          New-Item -ItemType Directory -Force $src | Out-Null
+          Set-Content (Join-Path $src "hello.txt") "v1" -NoNewline
+          Set-Content (Join-Path $src "keep.txt") "keep" -NoNewline
+          Set-Content (Join-Path $src "old.txt") "old" -NoNewline
+          $config = Join-Path $root "installer.toml"
+          @"
+          [app]
+          name = "Https Update Test"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "com.example.https-update-test"
+          main_exe = "hello.txt"
+          [[files]]
+          source = "src/hello.txt"
+          dest = "hello.txt"
+          [[files]]
+          source = "src/keep.txt"
+          dest = "keep.txt"
+          [[files]]
+          source = "src/old.txt"
+          dest = "old.txt"
+          [update]
+          feed_url = "$base/feed.json"
+          channel = "stable"
+          "@ | Set-Content $config
+          $setup = Join-Path $root "HttpsSetup.exe"
+          .\target\release\dropkit.exe build $config --stub target\release\dropkit-stub.exe --out $setup
+          if ($LASTEXITCODE -ne 0) { throw "HTTPS 更新测试包打包失败" }
+          $dir = Join-Path $root "install"
+          $r = Run-Setup3 $setup @("/silent", "`"/dir=$dir`"")
+          if ($r.Code -ne 0) { throw "旧版静默安装失败，退出码 $($r.Code): $($r.Text)" }
+          # check-update / update 全程 HTTPS：feed 与文件都从 raw.githubusercontent.com 下载。
+          $r = Run-Setup3 $setup @("/check-update", "`"/dir=$dir`"")
+          Write-Host $r.Text
+          if ($r.Code -ne 0) { throw "HTTPS /check-update 退出码应为 0，实际 $($r.Code)" }
+          if ($r.Text -notmatch "update available: 1\.0\.0 -> 1\.1\.0") { throw "HTTPS /check-update 未报新版" }
+          $log = Join-Path $root "https-update.log"
+          $r = Run-Setup3 $setup @("/update", "/silent", "`"/dir=$dir`"", "`"/log=$log`"")
+          if ($r.Code -ne 0) { Get-Content $log | Write-Host; throw "HTTPS /update 失败，退出码 $($r.Code)" }
+          $logText = Get-Content $log -Raw
+          Write-Host $logText
+          if ($logText -notmatch "downloaded hello\.txt") { throw "HTTPS 未下载改动文件 hello.txt" }
+          if ($logText -notmatch "downloaded new\.txt") { throw "HTTPS 未下载新增文件 new.txt" }
+          if ($logText -match "downloaded keep\.txt") { throw "HTTPS 未改动文件 keep.txt 不应下载" }
+          if ((Get-Content (Join-Path $dir "hello.txt") -Raw) -ne "v2 changed") { throw "HTTPS hello.txt 未更新" }
+          if (-not (Test-Path (Join-Path $dir "new.txt"))) { throw "HTTPS new.txt 未新增" }
+          if (Test-Path (Join-Path $dir "old.txt")) { throw "HTTPS old.txt 未删除" }
+          $state = Get-Content (Join-Path $dir ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.1.0") { throw "HTTPS 更新后 state 版本应为 1.1.0，实际 $($state.version)" }
+          Write-Host "HTTPS 增量更新 OK：只下改动、验哈希、删旧文件"
+          # 坏哈希 feed 同样走 HTTPS：下载后验哈希失败，退出码 4，文件与版本不动。
+          $r = Run-Setup3 $setup @("/update", "/silent", "`"/dir=$dir`"", "`"/feed=$base/feed-bad.json`"", "`"/log=$log`"")
+          if ($r.Code -ne 4) { Get-Content $log | Write-Host; throw "HTTPS 坏哈希 /update 退出码应为 4，实际 $($r.Code)" }
+          if ((Get-Content (Join-Path $dir "hello.txt") -Raw) -ne "v2 changed") { throw "HTTPS 坏哈希后 hello.txt 被改动" }
+          $state = Get-Content (Join-Path $dir ".dropkit\state.json") -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.1.0") { throw "HTTPS 坏哈希后 state 版本应保持 1.1.0" }
+          Write-Host "HTTPS 坏哈希回滚 OK：退出码 4，文件与版本未动"
+          $r = Run-Setup3 (Join-Path $dir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "HTTPS 更新后卸载失败，退出码 $($r.Code)" }
+          # 依赖补装 HTTPS 真下载：小体积 mock .cmd 模拟依赖安装包，
+          # 下载、验 sha256、静默运行写标记、复检通过后才装应用。
+          $marker = Join-Path $env:TEMP "dropkit-https-dep-marker.txt"
+          if (Test-Path $marker) { Remove-Item $marker -Force }
+          $markerToml = $marker.Replace("\", "/")
+          Set-Content (Join-Path $root "app.txt") "app" -NoNewline
+          $depConfig = Join-Path $root "dep-https.toml"
+          @"
+          [app]
+          name = "Dep Https"
+          version = "1.0.0"
+          publisher = "Example"
+          id = "com.example.dep-https"
+          main_exe = "app.txt"
+          [[files]]
+          source = "app.txt"
+          dest = "app.txt"
+          [[dependencies]]
+          id = "mock-runtime-https"
+          name = "Mock Runtime Https"
+          kind = "custom"
+          file_path = "$markerToml"
+          action = "install"
+          url = "$base/mock-setup.cmd"
+          sha256 = "b3f62a9cff8f1d29efced49971eeb99c41a59fde70f4e367c9b635a7ed2a7f65"
+          "@ | Set-Content $depConfig
+          $depSetup = Join-Path $root "DepHttps.exe"
+          .\target\release\dropkit.exe build $depConfig --stub target\release\dropkit-stub.exe --out $depSetup
+          if ($LASTEXITCODE -ne 0) { throw "HTTPS 依赖测试包打包失败" }
+          $depDir = Join-Path $root "dep-install"
+          $depLog = Join-Path $root "dep-https.log"
+          $r = Run-Setup3 $depSetup @("/silent", "`"/dir=$depDir`"", "`"/log=$depLog`"")
+          Get-Content $depLog | Write-Host
+          if ($r.Code -ne 0) { throw "HTTPS 依赖补装应成功，退出码 $($r.Code)" }
+          if (-not (Test-Path $marker)) { throw "HTTPS 下载的 mock 依赖未运行（标记文件缺失）" }
+          if ((Get-Content $depLog -Raw) -notmatch "sha256 verified") { throw "HTTPS 补装日志未验哈希" }
+          if ((Get-Content $depLog -Raw) -notmatch "downloading dependency .* from https://") { throw "补装日志未走 HTTPS 下载" }
+          $r = Run-Setup3 (Join-Path $depDir "uninstall.exe") @("/silent")
+          if ($r.Code -ne 0) { throw "HTTPS 依赖补装后卸载失败" }
+          Write-Host "HTTPS 依赖补装 OK：真下载、验哈希、静默运行、复检"
+
       - name: 签名（自签证书签包后仍可安装卸载）
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
