@@ -96,6 +96,7 @@ const IDC_FOOTER_NOTE: i32 = 1075;
 const IDC_KEEP_DATA: i32 = 1076;
 const IDC_CUSTOM_BODY: i32 = 1077;
 const IDC_CUSTOM_TEXT: i32 = 1078;
+const IDC_AGREE: i32 = 1079;
 /// Custom-page option rows: IDC_CUSTOM_OPTION_BASE + index
 /// (descriptions at IDC_CUSTOM_DESC_BASE + index).
 pub const IDC_CUSTOM_OPTION_BASE: i32 = 1300;
@@ -833,7 +834,11 @@ impl State {
                     _ => SW_SHOW,
                 },
             );
-            let _ = EnableWindow(next, page != Page::Installing);
+            let _ = EnableWindow(
+                next,
+                page != Page::Installing
+                    && (page != Page::License || is_checked(self.control(IDC_AGREE))),
+            );
         }
         layout_footer(self, page);
         set_text(back, &self.s("back"));
@@ -880,7 +885,11 @@ impl State {
                     self.show_page(Page::Components);
                 }
             }
-            Page::License => self.show_page(Page::Components),
+            Page::License => {
+                if is_checked(self.control(IDC_AGREE)) {
+                    self.show_page(Page::Components);
+                }
+            }
             Page::Components => {
                 if self.data.custom_pages.is_empty() {
                     self.show_page(Page::Directory);
@@ -1670,7 +1679,9 @@ fn create_controls(state: &mut State) {
         );
     }
 
-    // License: bordered text field filling the card content area.
+    // License: bordered text field plus an agree checkbox pinned
+    // below it (same gate as the WinUI front end: Next stays
+    // disabled until the box is checked, however long the text is).
     let license = state.data.license_text.replace('\n', "\r\n");
     let license_edit = create_control(
         state,
@@ -1685,10 +1696,28 @@ fn create_controls(state: &mut State) {
         INNER_X,
         CONTENT_TOP,
         INNER_W,
-        CONTENT_BOTTOM - CONTENT_TOP,
+        CONTENT_BOTTOM - CONTENT_TOP - 34,
         IDC_LICENSE_EDIT,
     );
     set_edit_margins(license_edit, 12);
+    let agree_label = if state.zh() {
+        "我已阅读并同意上述许可协议"
+    } else {
+        "I have read and agree to the license agreement"
+    };
+    create_control(
+        state,
+        Some(Page::License),
+        "BUTTON",
+        agree_label,
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        FontKind::Body,
+        INNER_X,
+        CONTENT_BOTTOM - 22,
+        INNER_W,
+        22,
+        IDC_AGREE,
+    );
 
     // Components: one column for up to three, two columns beyond
     // that, so ten components plus the shortcut block still fit the
@@ -2652,6 +2681,12 @@ unsafe extern "system" fn wnd_proc(
                 // Esc via the dialog manager.
                 2 => state.cancel(),
                 IDC_BROWSE => state.browse_for_folder(),
+                IDC_AGREE => {
+                    let enabled = is_checked(state.control(IDC_AGREE));
+                    unsafe {
+                        let _ = EnableWindow(state.control(IDC_NEXT), enabled);
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)

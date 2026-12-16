@@ -129,6 +129,23 @@ function Find-ByAutomationId([string]$Id, [int]$TimeoutSec = 60) {
   throw "找不到控件 AutomationId=$Id（模式 $Mode），已截图"
 }
 
+function Assert-AgreeGate([string]$AgreeId, [string]$NextId) {
+  # 长许可回归：同意勾选必须在窗口内可见（曾被 Auto 行高的文本框
+  # 挤出卡片），勾选前下一步禁用、勾选后启用。
+  $agree = Find-ByAutomationId $AgreeId
+  $r = $agree.Current.BoundingRectangle
+  if ($r.Width -le 0 -or $r.Height -le 0) { throw "同意勾选不可见: $AgreeId rect=$r" }
+  $next = Find-ByAutomationId $NextId
+  if ($next.Current.IsEnabled) { throw "未勾选同意时下一步不应可用" }
+  $toggle = $null
+  if ($agree.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+    if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+  } else { Invoke-Element $agree }
+  Start-Sleep -Milliseconds 500
+  $next = Find-ByAutomationId $NextId
+  if (-not $next.Current.IsEnabled) { throw "勾选同意后下一步仍不可用" }
+}
+
 function Invoke-Element($El) {
   $pattern = $null
   if ($El.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
@@ -318,13 +335,8 @@ try {
     Start-Sleep -Milliseconds 1000
     Assert-NoNewConsole $consoleBefore "welcome"
     Click-Id "NextButton" "welcome" 90          # 欢迎 -> 许可
-    $agree = Find-ByAutomationId "AgreeCheckBox"
     Save-Screenshot "license"
-    $toggle = $null
-    if ($agree.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
-      if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
-    } else { Invoke-Element $agree }
-    Start-Sleep -Milliseconds 500
+    Assert-AgreeGate "AgreeCheckBox" "NextButton"
     Click-Id "NextButton" "license-agreed"      # 许可 -> 组件
     Click-Id "NextButton" "components"          # 组件 -> 自定义页
     Invoke-CustomPagesWinUI                     # 自定义页 -> 目录
@@ -344,6 +356,8 @@ try {
     Start-Sleep -Milliseconds 1000
     Assert-NoNewConsole $consoleBefore "welcome"
     Click-Id "1002" "welcome" 90                # 欢迎 -> 许可
+    Save-Screenshot "license"
+    Assert-AgreeGate "1079" "1002"
     Click-Id "1002" "license"                   # 许可 -> 组件
     Click-Id "1002" "components"                # 组件 -> 自定义页
     Invoke-CustomPagesFallback                  # 自定义页 -> 目录

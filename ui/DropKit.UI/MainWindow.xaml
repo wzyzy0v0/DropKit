@@ -165,8 +165,9 @@
                     <!-- 许可协议：文本区 + 同意勾选。 -->
                     <Grid x:Name="LicensePage" Padding="{StaticResource PagePadding}"
                           Visibility="Collapsed">
+                        <!-- 文本行必须弹性（*）：Auto 会按长许可全文撑高，
+                             把同意勾选挤出卡片，下一步永远点不了。 -->
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
