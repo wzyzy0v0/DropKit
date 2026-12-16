@@ -300,10 +300,37 @@ function Get-Value([string]$Id) {
 }
 
 
+
+function Click-UpdateButtonWinUI([string]$Shot) {
+  # 更新按钮 AutomationId 在部分 UIA 树里报 Offscreen，按名称兜底。
+  $el = $null
+  $cond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, "UpdateButton")
+  $el = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+    [System.Windows.Automation.TreeScope]::Descendants, $cond)
+  if (-not $el) {
+    foreach ($name in @("Update now", "立即更新", "Finish", "完成")) {
+      $nameCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+      $el = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+        [System.Windows.Automation.TreeScope]::Descendants, $nameCond)
+      if ($el) { break }
+    }
+  }
+  if (-not $el) { Save-Screenshot "not-found-UpdateButton"; throw "找不到更新按钮" }
+  Save-Screenshot $Shot
+  Invoke-Element $el
+  Start-Sleep -Milliseconds 800
+}
+
 function Invoke-RunningPrompt([string]$UpdateButtonId) {
   # 主程序运行中点更新应先弹提示关闭；确认提示后杀掉主程序，
   # 再点更新应能继续。
-  Click-Id $UpdateButtonId "update-running-confirm" 90
+  if ($UpdateButtonId -eq "UpdateButton") {
+    Click-UpdateButtonWinUI "update-running-confirm"
+  } else {
+    Click-Id $UpdateButtonId "update-running-confirm" 90
+  }
   Start-Sleep -Milliseconds 1200
   Save-Screenshot "update-running-prompt"
   $ok = $null
@@ -323,7 +350,11 @@ function Invoke-RunningPrompt([string]$UpdateButtonId) {
       Stop-Process -Force
     Start-Sleep -Milliseconds 800
   }
-  Click-Id $UpdateButtonId "update-after-close" 30
+  if ($UpdateButtonId -eq "UpdateButton") {
+    Click-UpdateButtonWinUI "update-after-close"
+  } else {
+    Click-Id $UpdateButtonId "update-after-close" 30
+  }
 }
 
 # 启动安装包/卸载器。fallback 模式靠环境变量强制（仅测试用，见 docs/前端协议.md）。
@@ -375,7 +406,7 @@ try {
     if ($RunningProcessName) {
       Invoke-RunningPrompt "UpdateButton"
     } else {
-      Click-Id "UpdateButton" "update-confirm" 90
+      Click-UpdateButtonWinUI "update-confirm"
     }
     Start-Sleep -Milliseconds 1500
     Save-Screenshot "update-progress"
