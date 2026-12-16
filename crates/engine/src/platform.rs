@@ -512,13 +512,20 @@ impl Platform for PosixPlatform {
         let dir = self.program_data_dir().join("DropKit").join("locks");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join(format!("{app_id}-{}.lock", scope.as_str()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => Some(Box::new(PosixLock { path, _file: file })),
-            Err(_) => None,
+        // Serialize like the Windows named mutex: wait up to 120s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Some(Box::new(PosixLock { path, _file: file })),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => return None,
+            }
         }
     }
     fn register_uninstall(&self, info: &UninstallInfo) -> Result<String> {

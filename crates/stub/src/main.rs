@@ -41,14 +41,16 @@ use std::path::PathBuf;
 use std::process::ExitCode as ProcExit;
 
 use engine::InstalledState;
+#[cfg(windows)]
+use engine::{
+    check_update, check_update_with_timeout, detect_existing_install, main_process_running,
+};
 use engine::{
     check_update_options, default_platform, install, parse_args, repair_install,
     resolve_install_dir, resolve_scope, run_cleanup, uninstall_with_options, verify_install, Error,
     ExitCode, InstallOptions, InstallScope, InstallerArgs, Package, Platform, UiMode,
     UninstallOptions, UpdateOptions, HELP,
 };
-#[cfg(windows)]
-use engine::{check_update, check_update_with_timeout, detect_existing_install, main_process_running};
 
 /// Attach to the parent process console for CLI output. No-op when
 /// stdout is already a valid handle (terminal inherited it, or it is

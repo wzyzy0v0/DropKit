@@ -268,17 +268,17 @@ pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option
     if texts.is_empty() {
         return Ok(None);
     }
-    let default_lang = spec.ui.default_language.as_deref().unwrap_or("");
+    let default_lang = spec.ui.default_language.as_deref().unwrap_or("default");
     Ok(texts
         .get(default_lang)
-        .or_else(|| texts.get(""))
+        .or_else(|| texts.get("default"))
         .or_else(|| texts.get("en-US"))
         .or_else(|| texts.values().next())
         .cloned())
 }
 
-/// All configured license texts keyed by language ("" = the plain
-/// single-file form).
+/// All configured license texts keyed by language ("default" = the
+/// plain single-file form).
 pub fn read_license_texts(
     spec: &InstallerSpec,
     base_dir: &Path,
@@ -293,7 +293,8 @@ pub fn read_license_texts(
                     path.display()
                 )])
             })?;
-            out.insert(lang.to_string(), text);
+            let key = if lang.is_empty() { "default" } else { lang };
+            out.insert(key.to_string(), text);
         }
     }
     Ok(out)

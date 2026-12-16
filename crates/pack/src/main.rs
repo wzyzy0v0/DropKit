@@ -1130,27 +1130,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                println!(
-                    "scope: {:?}, arch: {}",
-                    spec.app.scope,
-                    spec.app.arch.as_str()
-                );
-                println!(
-                    "integration: {} environment, {} service(s), {} firewall rule(s), {} hook(s)",
-                    spec.environment.len(),
-                    spec.services.len(),
-                    spec.firewall_rules.len(),
-                    spec.hooks.len()
-                );
-                println!(
-                    "locales: {}",
-                    manifest
-                        .locales
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
                 match opened.authenticode {
                     Some((offset, size)) => {
                         println!("signed: yes (certificate table {size} bytes at offset {offset})")

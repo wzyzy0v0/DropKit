@@ -78,6 +78,7 @@ unsafe impl Send for MutexGuard {}
 impl Drop for MutexGuard {
     fn drop(&mut self) {
         unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
             let _ = CloseHandle(self.0);
         }
     }
@@ -1198,15 +1199,20 @@ impl Platform for WindowsPlatform {
         };
         let name_w = wide(&name);
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) }.ok()?;
-        let already = unsafe { windows::Win32::Foundation::GetLastError() }
-            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-        if already {
+        // Serialize concurrent operations for the same app+scope: wait
+        // up to 120s for the current holder instead of failing fast.
+        let wait =
+            unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 120_000) };
+        if wait == windows::Win32::Foundation::WAIT_OBJECT_0
+            || wait == windows::Win32::Foundation::WAIT_ABANDONED
+        {
+            Some(Box::new(MutexGuard(handle)))
+        } else {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            return None;
+            None
         }
-        Some(Box::new(MutexGuard(handle)))
     }
 
     fn unregister_uninstall(&self, app_id: &str) -> Result<()> {
