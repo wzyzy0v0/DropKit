@@ -29,7 +29,7 @@
 | **自定义向导页** | **回退自定义页** |
 | ![自定义页](docs/screenshot-winui-custom.png) | ![回退自定义页](docs/screenshot-fallback-custom.png) |
 
-没有 Windows App Runtime 时自动切换为原生回退界面，版式与 WinUI 版一致，安装和卸载都可完成：
+没有 Windows App Runtime 时自动切换为原生回退界面，版式与 WinUI 版一致，安装和卸载流程完整可用。
 
 | 回退安装进度 | 回退卸载确认 |
 | --- | --- |
