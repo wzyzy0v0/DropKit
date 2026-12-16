@@ -1802,15 +1802,15 @@ jobs:
           Set-Content "$work\app\hello.txt" "hello v05 1.1"
           & .\target\release\dropkit.exe build "$work\installer2.toml" --stub target\release\dropkit-stub.exe --out "$work\V05Setup-1.1.0.exe" | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "1.1.0 打包失败" }
-          & .\target\release\dropkit.exe feed "$work\installer2.toml" --package "$work\V05Setup-1.1.0.exe" --url "$work\V05Setup-1.1.0.exe" --out "$work\feed.json" --sign-key "$work\key.json" --channel stable | Write-Host
+          & .\target\release\dropkit.exe feed "$work\installer2.toml" --out "$work\feed.json" --base-url files --copy-to "$work\files" --sign-key "$work\key.json" --channel stable | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "签名 feed 生成失败" }
           & .\target\release\dropkit.exe verify-feed "$work\feed.json" --config "$work\installer.toml" --channel stable | Write-Host
           if ($LASTEXITCODE -ne 0) { throw "verify-feed 失败" }
-          Expect (Run "$userDir\uninstall.exe" @("/check-update","`"/feed=$work\feed.json`"")) 0 "签名 feed check-update"
+          Expect (Run $setup @("/check-update","`"/dir=$userDir`"","`"/feed=$work\feed.json`"")) 0 "签名 feed check-update"
           $feedText = Get-Content "$work\feed.json" -Raw
           Set-Content "$work\feed-bad.json" ($feedText -replace '1\.1\.0','9.9.9')
-          Expect (Run "$userDir\uninstall.exe" @("/update","/silent","`"/feed=$work\feed-bad.json`"")) 4 "篡改 feed 更新拒绝"
-          Expect (Run "$userDir\uninstall.exe" @("/update","/silent","`"/feed=$work\feed.json`"")) 0 "签名 feed 静默更新"
+          Expect (Run $setup @("/update","/silent","`"/dir=$userDir`"","`"/feed=$work\feed-bad.json`"")) 4 "篡改 feed 更新拒绝"
+          Expect (Run $setup @("/update","/silent","`"/dir=$userDir`"","`"/feed=$work\feed.json`"")) 0 "签名 feed 静默更新"
           $state = Get-Content "$userDir\.dropkit\state.json" -Raw | ConvertFrom-Json
           if ($state.version -ne "1.1.0" -or $state.scope -ne "user" -or -not $state.feed_sequence) { throw "更新后 state 不对: $($state | ConvertTo-Json -Compress)" }
           Write-Host "签名 feed 更新 OK（1.1.0、scope 保留、sequence 记录）"
