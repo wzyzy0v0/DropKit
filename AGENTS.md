@@ -85,7 +85,7 @@ cargo clippy --all-targets -- -D warnings
 
 ## 下一步
 
-- v0.1.1 已发布（GitHub Release：图形打包器压缩包、打包 CLI、示例安装包、SHA256SUMS；可执行资产为 CI 内生成的自签证书签名，非受信任证书，stub 保持未签名供打包）；增量更新、依赖检测补装、签名、自定义向导页、图标注入均已落地并经 Windows 真机验证。
+- v0.1.2 已发布（GitHub Release：图形打包器压缩包、打包 CLI、示例安装包、SHA256SUMS；可执行资产为 CI 内生成的自签证书签名，非受信任证书，stub 保持未签名供打包）；增量更新、依赖检测补装、签名、自定义向导页、图标注入均已落地并经 Windows 真机验证。
 - 后续按需再扩：chunk 级 delta 下载、向导内更新提示。
 
 ## 已知的坑

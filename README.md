@@ -37,9 +37,9 @@
 
 ## 下载安装
 
-[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.1.1 正式资产：
+[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.1.2 正式资产：
 
-- `DropKit-Builder-v0.1.1-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
+- `DropKit-Builder-v0.1.2-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
 - `dropkit.exe`：打包命令行工具，配合安装器本体 `dropkit-stub.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
 - `HelloSetup.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
 - `SHA256SUMS`：以上资产的 SHA-256 校验值。
