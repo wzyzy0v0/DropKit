@@ -1407,12 +1407,17 @@ fn cleanup_user_hive(root: HKEY, prefix: &str, cleanup: &UserRegistryCleanup) {
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
         cleanup.app_id
     ));
-    if let Some(location) = reg_string_value(root, &uninstall_key, "InstallLocation") {
-        if contains_ci(&location, &install_dir)
-            || contains_ci(&install_dir, location.trim_end_matches('\\'))
+    match reg_string_value(root, &uninstall_key, "InstallLocation") {
+        // Orphan entry with no location: a trace, not a live install.
+        None => reg_delete_tree(root, &uninstall_key),
+        Some(location) if location.trim().is_empty() => reg_delete_tree(root, &uninstall_key),
+        Some(location)
+            if contains_ci(&location, &install_dir)
+                || contains_ci(&install_dir, location.trim_end_matches('\\')) =>
         {
-            reg_delete_tree(root, &uninstall_key);
+            reg_delete_tree(root, &uninstall_key)
         }
+        _ => {}
     }
 
     // Autostart: per-user Run + StartupApproved, only when the
