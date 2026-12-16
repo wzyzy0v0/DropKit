@@ -46,6 +46,36 @@ pub struct UpdateFeed {
     /// Available releases, newest first by convention.
     #[serde(default)]
     pub releases: Vec<FeedRelease>,
+    /// Monotonic per-channel sequence (signed feeds).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Ed25519 signatures over the canonical feed (see feed_signing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<FeedSignature>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn default_rollout() -> u8 {
+    100
+}
+fn is_full_rollout(v: &u8) -> bool {
+    *v == 100
+}
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub value: String,
 }
 
 fn default_feed_schema_version() -> u32 {
@@ -63,6 +93,23 @@ pub struct FeedRelease {
     /// diffs against the installed state to find what to fetch).
     #[serde(default)]
     pub files: Vec<FeedFile>,
+    /// Payload architecture: x64 (default), arm64 or any.
+    #[serde(default = "default_release_arch", skip_serializing_if = "is_x64")]
+    pub arch: String,
+    /// Rollout percentage 0-100 (default 100).
+    #[serde(default = "default_rollout", skip_serializing_if = "is_full_rollout")]
+    pub rollout_percent: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mandatory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_supported_version: Option<String>,
+}
+
+fn default_release_arch() -> String {
+    "x64".to_string()
+}
+fn is_x64(v: &String) -> bool {
+    v == "x64"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -94,7 +141,7 @@ pub struct FeedChunk {
 }
 
 /// Highest feed `schema_version` this engine understands.
-pub const SUPPORTED_FEED_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_FEED_SCHEMA_VERSION: u32 = 2;
 
 /// Chunk size for delta downloads. Files larger than one chunk get
 /// chunk hashes in the feed; smaller files download whole.
@@ -200,6 +247,26 @@ pub fn validate_feed(feed: &UpdateFeed, app_id: &str, channel: &str) -> Result<(
         if !versions.insert(release.version.clone()) {
             return Err(bad(format!("duplicate release {}", release.version)));
         }
+        if !matches!(release.arch.as_str(), "x64" | "arm64" | "any") {
+            return Err(bad(format!(
+                "release {} arch '{}' must be x64, arm64 or any",
+                release.version, release.arch
+            )));
+        }
+        if release.rollout_percent > 100 {
+            return Err(bad(format!(
+                "release {} rollout_percent {} is over 100",
+                release.version, release.rollout_percent
+            )));
+        }
+        if let Some(min) = &release.min_supported_version {
+            if parse_version(min).is_none() {
+                return Err(bad(format!(
+                    "release {} min_supported_version '{min}' is not a dotted numeric version",
+                    release.version
+                )));
+            }
+        }
         if release.files.is_empty() {
             return Err(bad(format!("release {} lists no files", release.version)));
         }
@@ -273,11 +340,77 @@ pub fn validate_feed(feed: &UpdateFeed, app_id: &str, channel: &str) -> Result<(
 
 /// Newest release strictly newer than the installed version.
 pub fn select_release(feed: &UpdateFeed, installed_version: &str) -> Option<FeedRelease> {
+    select_release_for(feed, installed_version, &SelectOptions::default())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectOptions {
+    pub channel: String,
+    pub install_id: String,
+    pub app_id: String,
+    pub install_dir: String,
+    pub native_arch: String,
+    pub ignore_rollout: bool,
+}
+
+/// Stable rollout bucket 0-99 for one install/version/channel.
+pub fn rollout_bucket(app_id: &str, channel: &str, version: &str, install_id: &str) -> u64 {
+    let material = format!("dropkit-rollout-v1\0{app_id}\0{channel}\0{version}\0{install_id}");
+    let digest = crate::package::sha256_hex(material.as_bytes());
+    let bytes = crate::feed_signing::hex_decode(&digest[..16]).unwrap_or_default();
+    let mut value = 0u64;
+    for (i, b) in bytes.iter().enumerate() {
+        value |= (*b as u64) << (8 * i);
+    }
+    value % 100
+}
+
+pub fn release_is_mandatory(release: &FeedRelease, installed_version: &str) -> bool {
+    if release.mandatory {
+        return true;
+    }
+    match &release.min_supported_version {
+        Some(min) => compare_versions(installed_version, min) == Some(std::cmp::Ordering::Less),
+        None => false,
+    }
+}
+
+/// Newest eligible release: newer than installed, matching native
+/// architecture, and inside the rollout bucket (mandatory releases
+/// bypass rollout). A blocked newest release falls back to the
+/// next eligible one.
+pub fn select_release_for(
+    feed: &UpdateFeed,
+    installed_version: &str,
+    options: &SelectOptions,
+) -> Option<FeedRelease> {
+    let install_id = if options.install_id.is_empty() {
+        crate::package::sha256_hex(
+            format!("{}\0{}", options.app_id, options.install_dir.to_lowercase()).as_bytes(),
+        )
+    } else {
+        options.install_id.clone()
+    };
     feed.releases
         .iter()
         .filter(|release| {
             compare_versions(&release.version, installed_version)
                 == Some(std::cmp::Ordering::Greater)
+        })
+        .filter(|release| {
+            options.native_arch.is_empty()
+                || release.arch == "any"
+                || release.arch == options.native_arch
+        })
+        .filter(|release| {
+            options.ignore_rollout
+                || release_is_mandatory(release, installed_version)
+                || rollout_bucket(
+                    &options.app_id,
+                    &options.channel,
+                    &release.version,
+                    &install_id,
+                ) < release.rollout_percent as u64
         })
         .max_by(|a, b| {
             compare_versions(&a.version, &b.version).unwrap_or(std::cmp::Ordering::Equal)
@@ -344,6 +477,23 @@ pub struct UpdateCheck {
     /// Newest available release, when newer than installed.
     pub available: Option<FeedRelease>,
     pub state: InstalledState,
+    pub channel: String,
+    pub signature_verified: bool,
+    pub signature_key_id: Option<String>,
+    pub feed_sequence: u64,
+    pub feed_sha256: String,
+    /// Newest release exists but rollout deferred it for this install.
+    pub deferred: Option<FeedRelease>,
+}
+
+/// Options for one update check/apply.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    pub feed_override: Option<String>,
+    pub channel: Option<String>,
+    pub ignore_rollout: bool,
+    pub native_arch: String,
+    pub disable_hooks: bool,
 }
 
 fn resolve_feed_source(spec: &InstallerSpec, feed_override: Option<&str>) -> Result<String> {
@@ -362,14 +512,20 @@ fn resolve_feed_source(spec: &InstallerSpec, feed_override: Option<&str>) -> Res
         }
         return Ok(source.to_string());
     }
-    spec.update
+    let url = spec
+        .update
         .as_ref()
         .and_then(|update| update.feed_url.clone())
         .ok_or_else(|| {
             Error::InvalidArgs(
                 "no update feed configured ([update] feed_url) and no /feed= given".into(),
             )
-        })
+        })?;
+    Ok(url)
+}
+
+fn expand_feed_url(url: &str, channel: &str, arch: &str) -> String {
+    url.replace("{channel}", channel).replace("{arch}", arch)
 }
 
 fn load_state(spec: &InstallerSpec, install_dir: &Path) -> Result<InstalledState> {
@@ -410,31 +566,187 @@ pub fn check_update_with_timeout(
     timeout_secs: u64,
     log: &mut LogCallback,
 ) -> Result<UpdateCheck> {
+    check_update_options(
+        spec,
+        install_dir,
+        &UpdateOptions {
+            feed_override: feed_override.map(|s| s.to_string()),
+            ..Default::default()
+        },
+        timeout_secs,
+        log,
+    )
+}
+
+pub fn check_update_options(
+    spec: &InstallerSpec,
+    install_dir: &Path,
+    options: &UpdateOptions,
+    timeout_secs: u64,
+    log: &mut LogCallback,
+) -> Result<UpdateCheck> {
     let state = load_state(spec, install_dir)?;
-    let feed_source = resolve_feed_source(spec, feed_override)?;
-    let channel = spec
-        .update
-        .as_ref()
-        .map(|update| update.channel().to_string())
-        .unwrap_or_else(|| "stable".into());
-    log(&format!("checking for updates: {feed_source}"));
+    let channel = options
+        .channel
+        .clone()
+        .or_else(|| {
+            if state.channel.is_empty() {
+                None
+            } else {
+                Some(state.channel.clone())
+            }
+        })
+        .unwrap_or_else(|| {
+            spec.update
+                .as_ref()
+                .map(|update| update.channel().to_string())
+                .unwrap_or_else(|| "stable".into())
+        });
+    let native_arch = if options.native_arch.is_empty() {
+        match std::env::consts::ARCH {
+            "x86_64" => "x64".to_string(),
+            "aarch64" => "arm64".to_string(),
+            other => other.to_string(),
+        }
+    } else {
+        options.native_arch.clone()
+    };
+    let raw_source = resolve_feed_source(spec, options.feed_override.as_deref())?;
+    let feed_source = expand_feed_url(&raw_source, &channel, &native_arch);
+    if !raw_source.contains("{channel}")
+        && channel
+            != spec
+                .update
+                .as_ref()
+                .map(|u| u.channel().to_string())
+                .unwrap_or_else(|| "stable".into())
+    {
+        log("warning: feed_url has no {channel} placeholder; channel switching needs a placeholder URL or /feed=");
+    }
+    log(&format!(
+        "checking for updates: {} (channel {channel})",
+        crate::audit::feed_host(&feed_source)
+    ));
     let bytes = crate::fetch::fetch_bytes_with_timeout(&feed_source, timeout_secs)?;
-    let feed: UpdateFeed = serde_json::from_slice(&bytes)
+    // Verify the signature before trusting any feed field.
+    let (trust_keys, require_signature) = match &spec.update {
+        Some(update) => (update.trust_keys(), update.signature_required()),
+        None => (Vec::new(), false),
+    };
+    let same_channel = channel
+        == if state.channel.is_empty() {
+            spec.update
+                .as_ref()
+                .map(|u| u.channel().to_string())
+                .unwrap_or_else(|| "stable".into())
+        } else {
+            state.channel.clone()
+        };
+    let (feed_value, verification) = crate::feed_signing::verify_feed_bytes(
+        &bytes,
+        &trust_keys,
+        &channel,
+        require_signature,
+        if same_channel { state.feed_sequence } else { 0 },
+        if same_channel { &state.feed_sha256 } else { "" },
+        crate::timeutil::now_unix(),
+    )?;
+    if verification.signed {
+        log(&format!(
+            "feed signature: verified (key {})",
+            verification.key_id.as_deref().unwrap_or("")
+        ));
+    } else if !trust_keys.is_empty() {
+        log("warning: feed is unsigned (legacy); this package trusts a signing key");
+    } else {
+        log("feed signature: unsigned (legacy)");
+    }
+    let feed: UpdateFeed = serde_json::from_value(feed_value)
         .map_err(|e| Error::Payload(format!("update feed parse error: {e}")))?;
     validate_feed(&feed, &spec.app.id, &channel)?;
-    let available = select_release(&feed, &state.version);
+    let select_options = SelectOptions {
+        channel: channel.clone(),
+        install_id: state.install_id.clone(),
+        app_id: spec.app.id.clone(),
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        native_arch: native_arch.clone(),
+        ignore_rollout: options.ignore_rollout,
+    };
+    let available = select_release_for(&feed, &state.version, &select_options);
+    // Deferred: a newer release exists but rollout/arch held it back.
+    let newest = select_release_for(
+        &feed,
+        &state.version,
+        &SelectOptions {
+            ignore_rollout: true,
+            ..select_options.clone()
+        },
+    );
+    let deferred = match (&newest, &available) {
+        (Some(newest), Some(available)) if newest.version != available.version => {
+            Some(newest.clone())
+        }
+        (Some(newest), None) => Some(newest.clone()),
+        _ => None,
+    };
+    if let Some(deferred) = &deferred {
+        let fallback_id = crate::package::sha256_hex(
+            format!(
+                "{}\0{}",
+                spec.app.id,
+                install_dir.to_string_lossy().to_lowercase()
+            )
+            .as_bytes(),
+        );
+        let bucket = rollout_bucket(
+            &spec.app.id,
+            &channel,
+            &deferred.version,
+            if state.install_id.is_empty() {
+                &fallback_id
+            } else {
+                &state.install_id
+            },
+        );
+        log(&format!(
+            "release {} rollout {}%, bucket {bucket}, deferred",
+            deferred.version, deferred.rollout_percent
+        ));
+    }
     match &available {
         Some(release) => log(&format!(
-            "update available: {} -> {}",
-            state.version, release.version
+            "update available: {} -> {}{}",
+            state.version,
+            release.version,
+            if release_is_mandatory(release, &state.version) {
+                " (mandatory)"
+            } else {
+                ""
+            }
         )),
         None => log(&format!("up to date: {}", state.version)),
+    }
+    // Record the verified sequence (best effort on read-only checks;
+    // apply_update persists it with the new state).
+    if verification.signed && verification.sequence > state.feed_sequence {
+        let mut recorded = state.clone();
+        recorded.feed_sequence = verification.sequence;
+        recorded.feed_sha256 = verification.canonical_sha256.clone();
+        if recorded.save().is_err() {
+            log("warning: could not record feed sequence (install dir not writable)");
+        }
     }
     Ok(UpdateCheck {
         installed_version: state.version.clone(),
         feed_source,
         available,
         state,
+        channel,
+        signature_verified: verification.signed,
+        signature_key_id: verification.key_id,
+        feed_sequence: verification.sequence,
+        feed_sha256: verification.canonical_sha256,
+        deferred,
     })
 }
 
@@ -472,6 +784,28 @@ pub fn apply_update_with_progress(
     log: &mut LogCallback,
     progress: &mut ProgressCallback,
 ) -> Result<UpdateOutcome> {
+    apply_update_options(
+        spec,
+        install_dir,
+        platform,
+        &UpdateOptions {
+            feed_override: feed_override.map(|s| s.to_string()),
+            native_arch: platform.native_arch(),
+            ..Default::default()
+        },
+        log,
+        progress,
+    )
+}
+
+pub fn apply_update_options(
+    spec: &InstallerSpec,
+    install_dir: &Path,
+    platform: &dyn Platform,
+    options: &UpdateOptions,
+    log: &mut LogCallback,
+    progress: &mut ProgressCallback,
+) -> Result<UpdateOutcome> {
     let report = |percent: u8, message: String, progress: &mut ProgressCallback| {
         progress(&Progress {
             percent,
@@ -480,9 +814,19 @@ pub fn apply_update_with_progress(
         });
     };
     report(2, "checking for updates".into(), progress);
-    let check = check_update(spec, install_dir, feed_override, log)?;
+    let check = check_update_options(spec, install_dir, options, 900, log)?;
     let state = check.state.clone();
     let Some(release) = check.available.clone() else {
+        // A confirmed up-to-date check also confirms the channel.
+        if let Some(channel) = &options.channel {
+            if state.channel != *channel {
+                let mut recorded = state.clone();
+                recorded.channel = channel.clone();
+                recorded.feed_sequence = check.feed_sequence;
+                recorded.feed_sha256 = check.feed_sha256.clone();
+                let _ = recorded.save();
+            }
+        }
         report(100, "up to date".into(), progress);
         return Ok(UpdateOutcome {
             from_version: state.version.clone(),
@@ -572,7 +916,17 @@ pub fn apply_update_with_progress(
     log(&format!("update download total: {bytes_downloaded} bytes"));
     report(85, "applying update".into(), progress);
 
-    let result = apply_plan(spec, install_dir, platform, &state, &plan, &staged, log);
+    let result = apply_plan(
+        spec,
+        install_dir,
+        platform,
+        &state,
+        &plan,
+        &staged,
+        &check,
+        options,
+        log,
+    );
     let _ = std::fs::remove_dir_all(&staging);
     match result {
         Ok(()) => {
@@ -676,6 +1030,7 @@ fn download_delta(
     Ok(fetched)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_plan(
     spec: &InstallerSpec,
     install_dir: &Path,
@@ -683,12 +1038,50 @@ fn apply_plan(
     state: &InstalledState,
     plan: &UpdatePlan,
     staged: &[(FeedFile, PathBuf)],
+    check: &UpdateCheck,
+    options: &UpdateOptions,
     log: &mut LogCallback,
 ) -> Result<()> {
     let state_dir = InstalledState::state_dir(install_dir);
     let journal = Journal::create(&state_dir)?;
     let mut txn = crate::install::Txn::new(journal, platform);
+    let selected: std::collections::HashSet<String> = state.components.iter().cloned().collect();
+    let empty_accounts = std::collections::BTreeMap::new();
+    let empty_passwords = std::collections::BTreeMap::new();
+    let no_adopt: Vec<String> = Vec::new();
+    let integration_ctx = crate::integration::IntegrationContext {
+        spec,
+        install_dir,
+        scope: state.scope,
+        selected: &selected,
+        answers: &state.answers,
+        language: &state.language,
+        previous_version: &state.version,
+        disable_hooks: options.disable_hooks,
+        force_adopt_services: &no_adopt,
+        service_accounts: &empty_accounts,
+        service_passwords: &empty_passwords,
+        audit_dir: Some(platform.audit_dir(state.scope)),
+        audit: Some(crate::audit::AuditContext::new(
+            &spec.app.id,
+            &plan.release.version,
+            "update",
+            state.scope,
+        )),
+    };
     let result = (|| -> Result<()> {
+        let mut registry_records = state.integration.registry_values.clone();
+        crate::integration::run_config_hooks(
+            &integration_ctx,
+            platform,
+            crate::config::HookPhase::PreUpdate,
+            Some(&mut txn),
+            &mut registry_records,
+            log,
+        )?;
+        // Stop owned services before replacing their binaries.
+        let _running =
+            crate::integration::stop_services(&integration_ctx, platform, &state.integration, log);
         // Back up state.json so rollback restores the old version.
         let state_path = state_dir.join("state.json");
         let backup = txn.journal.next_backup();
@@ -725,6 +1118,22 @@ fn apply_plan(
                 }
             }
         }
+        // Integration follows the new manifest; services restart.
+        let mut integration = crate::integration::apply_integration(
+            &integration_ctx,
+            &mut txn,
+            &state.integration,
+            log,
+        )?;
+        crate::integration::run_config_hooks(
+            &integration_ctx,
+            platform,
+            crate::config::HookPhase::PostUpdate,
+            Some(&mut txn),
+            &mut registry_records,
+            log,
+        )?;
+        integration.registry_values = registry_records;
         let uninstaller = install_dir.join("uninstall.exe");
         let display_icon = [".dropkit/app.ico", ".dropkit/app.png"]
             .iter()
@@ -748,13 +1157,17 @@ fn apply_plan(
             quiet_uninstall_command: format!("\"{}\" /uninstall /silent", uninstaller.display()),
             estimated_size_kb: total_size / 1024,
             display_icon,
+            scope: state.scope,
+            url: spec.app.url.clone().unwrap_or_default(),
         };
         let uninstall_key = format!(
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
             spec.app.id
         );
-        txn.journal
-            .record(Undo::DeleteRegistryKey { key: uninstall_key })?;
+        txn.journal.record(Undo::DeleteRegistryKey {
+            key: uninstall_key,
+            hive: state.scope.hive().to_string(),
+        })?;
         platform.register_uninstall(&info)?;
         let new_state = InstalledState {
             app_id: state.app_id.clone(),
@@ -769,6 +1182,20 @@ fn apply_plan(
             autostart_name: state.autostart_name.clone(),
             components: state.components.clone(),
             answers: state.answers.clone(),
+            state_schema: 2,
+            scope: state.scope,
+            arch: state.arch.clone(),
+            owner_sid: state.owner_sid.clone(),
+            language: state.language.clone(),
+            install_id: if state.install_id.is_empty() {
+                crate::protocol::random_hex(16)
+            } else {
+                state.install_id.clone()
+            },
+            channel: check.channel.clone(),
+            feed_sequence: check.feed_sequence,
+            feed_sha256: check.feed_sha256.clone(),
+            integration,
         };
         new_state.save()?;
         Ok(())
@@ -797,6 +1224,8 @@ fn apply_plan(
                 ),
                 estimated_size_kb: 0,
                 display_icon: None,
+                scope: state.scope,
+                url: String::new(),
             });
             Err(match e {
                 Error::Install(_) | Error::Payload(_) => e,
@@ -858,9 +1287,17 @@ fn feed_for_release_entries(
         schema_version: SUPPORTED_FEED_SCHEMA_VERSION,
         app_id: spec.app.id.clone(),
         channel,
+        sequence: 0,
+        issued_at: None,
+        expires_at: None,
+        signatures: Vec::new(),
         releases: vec![FeedRelease {
             version: spec.app.version.clone(),
             notes_url: None,
+            arch: spec.app.arch.as_str().to_string(),
+            rollout_percent: 100,
+            mandatory: false,
+            min_supported_version: None,
             files: files
                 .into_iter()
                 .map(|(path, size, sha256, chunks)| {

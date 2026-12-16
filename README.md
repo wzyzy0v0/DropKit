@@ -37,11 +37,11 @@
 
 ## 下载安装
 
-[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.2.0 正式资产：
+[Releases](https://github.com/wzyzy0v0/DropKit/releases) 提供 v0.5.0 正式资产，x64 与 ARM64 双架构：
 
-- `DropKit-Builder-v0.2.0-win-x64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
-- `dropkit.exe`：打包命令行工具，配合安装器本体 `dropkit-stub.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
-- `HelloSetup.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
+- `DropKit-Builder-v0.5.0-win-x64.zip` / `DropKit-Builder-v0.5.0-win-arm64.zip`：图形打包器，解压后运行 `DropKit.Builder.exe`（同目录已带打包 CLI、安装器本体与 WinUI 前端）。需要 Windows App Runtime 2.7 与 .NET 10 运行时。
+- `dropkit-win-x64.exe` / `dropkit-win-arm64.exe`：打包命令行工具，配合对应架构的安装器本体 `dropkit-stub-win-x64.exe` / `dropkit-stub-win-arm64.exe` 使用（打包器压缩包内含）；用法见「从源码构建」。
+- `HelloSetup-win-x64.exe` / `HelloSetup-win-arm64.exe`：带 WinUI 界面的示例安装包，直接运行即可体验完整安装与卸载向导。
 - `SHA256SUMS`：以上资产的 SHA-256 校验值。
 
 以上可执行文件使用自签证书（CN=wzyzy0v0 (self-signed)）做 Authenticode 签名。自签证书不受 Windows 信任，SmartScreen 仍可能提示，签名只表明文件自发布后未被改动；可用 SHA256SUMS 核对下载文件。
@@ -58,8 +58,8 @@
 - 安装器本体（stub）约 0.95 MiB，应用数据附加在文件尾部。带 WinUI
   界面的示例安装包约 2.77 MB：前端发布目录约 5.4 MiB（投影程序集
   发布时裁剪、去掉 PDB），压缩后随包分发。
-- `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`），`feed` 生成更新清单，`sign` 给已打好的包补签。
-- 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，应用类型、安装目录、组件、依赖、许可与更新来源都有预选可直接套用，软件/安装器/卸载器图标、许可、主程序与输出路径都有浏览按钮，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通；重新保存已有配置时，界面未建模的段落（如 `[[ui.pages]]` 自定义页）逐字保留，不会丢失。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
+- `dropkit init` 生成配置模板，`validate` 校验配置（含语言覆盖率，`--strict-i18n` 缺键报错），`inspect` 查看包内容或已装应用状态与审计（`--installed`），`feed` 生成更新清单，`keygen` 生成更新签名钥匙，`verify-feed` 验 feed，`winget` 生成 winget 清单，`sign` 给已打好的包补签。
+- 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，应用类型、安装范围、架构、安装目录、组件、依赖、许可、更新来源与签名公钥都有预选可直接套用，软件/安装器/卸载器图标、许可、主程序与输出路径都有浏览按钮，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通；重新保存已有配置时，界面未建模的段落（如 `[[ui.pages]]` 自定义页）逐字保留，不会丢失。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
 
 <p align="center"><img src="docs/screenshot-builder.png" width="840" alt="图形打包器"></p>
 
@@ -68,25 +68,28 @@
 - 图形界面优先使用 WinUI 3（Mica 材质、深浅色跟随系统），欢迎、许可协议、组件、目录、安装、完成六步走完。
 - 没有 Windows App Runtime 2.7 或 .NET 10 运行时时，自动切换原生回退界面，流程完整，样式朴素一些。
 - 进度平滑显示，小包不会一闪而过，最短展示 3.5 秒可配置，当前文件看得清；实际安装不拖慢。
-- 界面本身不需要管理员权限，真正写入时才弹 UAC。
+- 界面本身不需要管理员权限；系统范围安装真正写入时才弹 UAC，用户范围全程不提权。双范围包向导有范围选择页（仅当前用户 / 所有用户），目录随选择切换。
+- 多语言：内置中文与英文，配置可随包带更多语言（`locales/` 文件或 `[strings.<lang>]`），向导语言按 `/lang=`、已装状态、系统语言、配置默认的顺序选，RTL 语言镜像布局。
 - 打开安装器和卸载器不会弹出终端窗口。
 - 自定义向导页 `[[ui.pages]]`：文本、单行输入、多选、单选四种页，双前端渲染，答案写入状态文件，选项可关联组件决定装不装。
 - 应用图标 `[app] icon`（`.ico` / `.png`）：欢迎页大图标原样显示，取最大帧按显示尺寸与 DPI 缩放，不模糊。安装器文件图标在软件图标右下角加下载线性角标（箭头入托盘），卸载器加垃圾桶角标，角标颜色按图标底色自动适配对比；也可配 `installer_icon` / `uninstaller_icon` 自定义图标原样使用。向导窗口、任务栏与卸载列表图标同源。
 
 ### 安装与卸载
 
-- 默认安装到 `C:\Program Files\<应用名>`，并登记到 Windows「已安装的应用」列表，版本号取自配置。
+- 安装范围可配：系统范围装到 `C:\Program Files\<应用名>`（HKLM、公共桌面/开始菜单、管理员提权），用户范围装到 `%LocalAppData%\Programs\<应用名>`（HKCU、用户桌面/开始菜单、免提权），也可两者可选并存。登记到 Windows「已安装的应用」列表对应范围，版本号取自配置；设置里「修改」进入修复向导。支持 x64 与 ARM64。
 - 安装过程记录事务日志，失败时自动回滚，不留半成品。
 - 支持覆盖升级；降级默认拒绝，加 `/allow-downgrade` 后放行。检测到已有安装时自动定位旧安装位置：目录页默认填旧目录并显示已安装版本，静默升级无 `/dir` 也沿用旧目录。
 - 卸载删除程序文件、快捷方式、注册表项与安装文件夹，开着文件夹卸载也能清理干净；勾选保留时仅删除程序文件，用户文件保留。
-- 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。
+- 静默安装与静默卸载使用命令行参数，适合脚本和 CI；失败返回非零退出码。企业参数齐全：`/passive` 只显进度、`/quiet`、`/scope=`、`/result-json=` 结构化结果、`/answers=` 答案文件、`/keep-user-data`、`/lang=`、`/norestart` / `/forcerestart`（需重启返回 3010），默认日志落 `%TEMP%\DropKit\`。Intune 部署与检测规则见 [docs/企业部署.md](docs/企业部署.md)。
+- 系统集成记账管理：`[[environment]]` 环境变量段、`[[services]]` Windows 服务、`[[firewall_rules]]` 防火墙规则进事务日志，升级增删、卸载只摘自己登记的，第三方改动不覆盖。受限 hook（`[[hooks]]`）只跑安装目录内的打包程序或写白名单注册表键，带超时与审计。
+- 修复与校验：`/repair` 按状态记账恢复缺失/损坏文件与集成，`/verify` 只读报告漂移（有漂移退出码 8）。操作审计日志 JSON Lines 落 ProgramData / LocalAppData，可选哈希链。
 - 依赖项安装前真检测：Windows App Runtime、.NET、WebView2、VC++ 运行库与自定义注册表/文件规则；缺失时可下载补装（验 SHA-256 后静默运行）、停下报错或警告继续，配置 `[[dependencies]]`。
-- 增量更新：`dropkit feed` 生成更新清单并与文件一起发布，已安装应用 `/check-update` 查新版、`/update` 更新。大文件按 256 KiB 块级差分只下载改动块（逐块与整文件验 SHA-256，失败回滚）；旧版 feed 无块信息时自动整文件下载。图形向导内可检查更新：发现新版提示、查看更新说明、一键更新带进度，主程序运行中先提示关闭；静默参数行为不变。
+- 增量更新：`dropkit feed` 生成更新清单并与文件一起发布，已安装应用 `/check-update` 查新版、`/update` 更新。大文件按 256 KiB 块级差分只下载改动块（逐块与整文件验 SHA-256，失败回滚）；旧版 feed 无块信息时自动整文件下载。图形向导内可检查更新：发现新版提示、查看更新说明、一键更新带进度，主程序运行中先提示关闭；静默参数行为不变。feed 可用 Ed25519 签名（`dropkit keygen` 生成钥匙，公钥进配置，验签不过不下载），支持更新通道（`/channel=`）、按架构分发、百分比灰度与强制更新。`dropkit winget` 生成 winget 三份清单供提交 winget-pkgs。
 - 代码签名：打包后调用外部 signtool 给整个安装包做 Authenticode 签名（证书自备，配置 `[signing]` 或打包参数/环境变量），签名包安装卸载与未签名一致。本仓库 Release 资产为自签证书签名，非受信任证书。
 
 ### 还没做的（规划中）
 
-- 仅支持系统目录安装与管理员提权，不支持当前用户免提权安装；系统要求 Windows 10 1809 及以上、x64。
+- 受信任代码签名证书未定：Release 资产仍为自签（见上），签名接口已齐，换证书即可。系统要求 Windows 10 1809 及以上，x64 / ARM64。
 
 ## 从源码构建
 
@@ -122,18 +125,28 @@ dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-cont
 
 | 参数 | 作用 |
 | --- | --- |
-| `/silent`、`/verysilent` | 静默安装，不弹界面 |
+| `/silent`、`/verysilent`、`/quiet` | 静默安装，不弹界面 |
+| `/passive` | 只显示进度，不可交互、无完成页 |
+| `/scope=user\|machine` | 安装范围（双范围包） |
 | `/dir=PATH` | 指定安装目录 |
-| `/log=PATH` | 把安装日志写到指定文件 |
+| `/log=PATH`、`/log-append` | 日志文件（默认 `%TEMP%\DropKit\`）与追加模式 |
+| `/result-json=PATH` | 结构化操作结果，成功失败都写 |
+| `/lang=xx-YY` | 向导语言 |
 | `/components=a,b` | 只装列出的组件（必填组件始终会装） |
+| `/answers=PATH` | 自定义页答案 JSON 文件 |
 | `/uninstall` | 卸载；加 `/silent` 为静默卸载，不加进卸载向导 |
+| `/keep-user-data` | 静默卸载保留安装目录中的用户文件 |
+| `/repair` / `/verify` | 修复已装应用 / 只读校验漂移 |
 | `/allow-downgrade` | 允许降级安装，默认拒绝 |
 | `/check-update` | 查更新 feed 并报告，不改动、不提权 |
 | `/update` | 下载并应用最新增量更新 |
 | `/feed=URL_OR_PATH` | 指定更新 feed 来源，覆盖配置 |
+| `/channel=NAME`、`/ignore-rollout` | 更新通道 / 绕过灰度分桶 |
+| `/norestart`、`/forcerestart` | 不重启（返回 3010）/ 成功后重启 |
+| `/disable-hooks` | 跳过配置 hook（required hook 被跳过退出 9） |
 | `/help` | 显示参数说明 |
 
-退出码：0 成功，1 通用失败，2 参数或配置错误，3 提权失败，4 安装包数据损坏，5 安装或卸载失败已回滚，6 降级被拒绝，7 依赖不满足，3010 成功但需要重启。
+退出码：0 成功，1 通用失败，2 参数或配置错误，3 提权失败，4 安装包或 feed 数据损坏（含验签失败），5 安装或卸载失败已回滚，6 降级被拒绝，7 依赖不满足，8 校验漂移，9 hook 失败，10 系统集成失败，3010 成功但需要重启。
 
 跑测试：`cargo test`（Linux 上也能跑引擎测试）；真正的打包、安装、卸载、GUI 自动化验证在 GitHub Actions 的 Windows 流程里。
 

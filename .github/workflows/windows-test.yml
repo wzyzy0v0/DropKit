@@ -1658,6 +1658,205 @@ jobs:
             Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
           }
 
+
+      - name: v0.5 双范围/集成/repair/签名 feed/winget/企业参数
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Run([string]$exe, [string[]]$args2) {
+            $p = Start-Process $exe -Wait -PassThru -ArgumentList $args2
+            return $p.ExitCode
+          }
+          function Expect([int]$got, [int]$want, [string]$what) {
+            if ($got -ne $want) { throw "$what 退出码 $got（期望 $want）" }
+            Write-Host "$what OK（$got）"
+          }
+          $work = Join-Path $env:RUNNER_TEMP "v05"
+          New-Item -ItemType Directory -Force "$work\app" | Out-Null
+          # 真 Windows Service 与 hook 程序（csc 编译）
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { $csc = "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe" }
+          Set-Content "$work\service.cs" @"
+          using System.ServiceProcess; using System.Threading;
+          class Svc : ServiceBase { protected override void OnStart(string[] a) {}
+            static void Main() { if (System.Environment.UserInteractive) { Thread.Sleep(50); return; } Run(new Svc()); } }
+          "@
+          Set-Content "$work\init.cs" "class P { static int Main() { return 0; } }"
+          & $csc /nologo /out:"$work\app\service.exe" /r:System.ServiceProcess.dll "$work\service.cs"
+          if ($LASTEXITCODE -ne 0) { throw "service.exe 编译失败" }
+          & $csc /nologo /out:"$work\app\init.exe" "$work\init.cs"
+          if ($LASTEXITCODE -ne 0) { throw "init.exe 编译失败" }
+          Set-Content "$work\app\hello.txt" "hello v05"
+          # keygen + 公钥进配置
+          & .\target\release\dropkit.exe keygen --out "$work\key.json" | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "keygen 失败" }
+          $key = Get-Content "$work\key.json" -Raw | ConvertFrom-Json
+          $cfg = @"
+          [app]
+          name = "V05 App"
+          version = "1.0.0"
+          publisher = "DropKit CI"
+          id = "com.dropkit.ci-v05"
+          main_exe = "hello.txt"
+          scope = "both"
+          default_scope = "user"
+          url = "https://example.com/v05"
+          [[files]]
+          source = "app/hello.txt"
+          dest = "hello.txt"
+          [[files]]
+          source = "app/service.exe"
+          dest = "service.exe"
+          [[files]]
+          source = "app/init.exe"
+          dest = "init.exe"
+          [[shortcuts]]
+          name = { "zh-CN" = "V05 应用", "en-US" = "V05 App" }
+          target = "hello.txt"
+          location = "desktop"
+          [[environment]]
+          name = "PATH"
+          action = "append"
+          value = "{install_dir}"
+          [[services]]
+          name = "DropKitCiV05"
+          binary = "service.exe"
+          start = "manual"
+          start_after_install = true
+          [[firewall_rules]]
+          name = "V05 App"
+          direction = "in"
+          protocol = "tcp"
+          local_ports = "18099"
+          profile = "private"
+          [[hooks]]
+          id = "init"
+          phase = "post_install"
+          action = "run"
+          program = "init.exe"
+          timeout_ms = 10000
+          [ui]
+          mode = "auto"
+          default_language = "zh-CN"
+          [update]
+          feed_url = "https://example.com/v05/{channel}/{arch}/feed.json"
+          channel = "stable"
+          public_key = "$($key.public_key)"
+          require_signature = true
+          [winget]
+          package_identifier = "DropKit.CiV05"
+          license = "MIT"
+          short_description = "V05 App"
+          "@
+          Set-Content "$work\installer.toml" $cfg
+          & .\target\release\dropkit.exe validate "$work\installer.toml" | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "v05 配置校验失败" }
+          $setup = "$work\V05Setup.exe"
+          & .\target\release\dropkit.exe build "$work\installer.toml" --stub target\release\dropkit-stub.exe --out $setup | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "v05 打包失败" }
+
+          $userDir = "$work\user-install"; $machineDir = "$work\machine-install"
+          # 参数冲突退出 2
+          Expect (Run $setup @("/silent","/norestart","/forcerestart")) 2 "norestart/forcerestart 冲突"
+          # user 范围静默装（免提权路径，HKCU 登记）+ result-json
+          Expect (Run $setup @("/silent","/scope=user","`"/dir=$userDir`"","`"/result-json=$work\result.json`"","/lang=en-US")) 0 "user 范围静默安装"
+          $result = Get-Content "$work\result.json" -Raw | ConvertFrom-Json
+          if ($result.scope -ne "user" -or $result.exit_code -ne 0) { throw "result-json 字段不对: $($result | ConvertTo-Json -Compress)" }
+          if (-not (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05")) { throw "HKCU 卸载登记缺失" }
+          $modify = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05").ModifyPath
+          if ($modify -notmatch "/repair") { throw "ModifyPath 未指向 repair: $modify" }
+          Write-Host "user 范围 HKCU 登记 + ModifyPath OK"
+          # machine 范围装（集成：PATH/服务/防火墙/hook）
+          Expect (Run $setup @("/silent","/scope=machine","`"/dir=$machineDir`"")) 0 "machine 范围静默安装"
+          if (-not (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05")) { throw "HKLM 卸载登记缺失" }
+          $svc = Get-Service DropKitCiV05 -ErrorAction SilentlyContinue
+          if (-not $svc) { throw "服务未登记" }
+          if ($svc.Status -ne "Running") { throw "服务未启动: $($svc.Status)" }
+          $pathVal = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").Path
+          if ($pathVal -notlike "*$machineDir*") { throw "machine PATH 未含安装目录" }
+          $fw = netsh advfirewall firewall show rule name="DropKit:com.dropkit.ci-v05:V05 App"
+          if ($LASTEXITCODE -ne 0) { throw "防火墙规则缺失" }
+          Write-Host "machine 集成 OK（服务 Running、PATH、防火墙）"
+          # 双份并存静默无 scope 退出 2
+          Expect (Run $setup @("/silent")) 2 "双份并存静默无 scope"
+          # verify 无漂移（machine 目录 state）
+          Expect (Run $setup @("/verify","`"/dir=$machineDir`"")) 0 "verify 无漂移"
+          # 制造漂移：删文件、删服务、删防火墙、摘 PATH
+          Remove-Item "$machineDir\hello.txt" -Force
+          Stop-Service DropKitCiV05 -Force -ErrorAction SilentlyContinue
+          sc.exe delete DropKitCiV05 | Out-Null
+          netsh advfirewall firewall delete rule name="DropKit:com.dropkit.ci-v05:V05 App" | Out-Null
+          $envKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+          $cur = (Get-ItemProperty $envKey).Path
+          Set-ItemProperty $envKey -Name Path -Value (($cur -split ';' | Where-Object { $_ -ne $machineDir }) -join ';')
+          Expect (Run $setup @("/verify","`"/dir=$machineDir`"","`"/result-json=$work\verify.json`"")) 8 "verify 检出漂移"
+          $vj = Get-Content "$work\verify.json" -Raw | ConvertFrom-Json
+          if (-not $vj.drift -or $vj.drift.Count -lt 3) { throw "verify drift 清单不全: $($vj | ConvertTo-Json -Compress)" }
+          Write-Host "漂移清单 OK: $($vj.drift.Count) 项"
+          Expect (Run "$machineDir\uninstall.exe" @("/repair","/silent")) 0 "repair 修复"
+          Expect (Run $setup @("/verify","`"/dir=$machineDir`"")) 0 "repair 后 verify 无漂移"
+          if ((Get-Service DropKitCiV05).Status -ne "Running") { throw "repair 后服务未运行" }
+          Write-Host "repair OK（文件/服务/防火墙/PATH 恢复）"
+          # 签名 feed：生成 1.1.0 包 + feed，check 验签，篡改后退出 4
+          $cfg2 = $cfg -replace 'version = "1.0.0"','version = "1.1.0"'
+          Set-Content "$work\installer2.toml" $cfg2
+          Set-Content "$work\app\hello.txt" "hello v05 1.1"
+          & .\target\release\dropkit.exe build "$work\installer2.toml" --stub target\release\dropkit-stub.exe --out "$work\V05Setup-1.1.0.exe" | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "1.1.0 打包失败" }
+          & .\target\release\dropkit.exe feed "$work\installer2.toml" --package "$work\V05Setup-1.1.0.exe" --url "$work\V05Setup-1.1.0.exe" --out "$work\feed.json" --sign-key "$work\key.json" --channel stable | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "签名 feed 生成失败" }
+          & .\target\release\dropkit.exe verify-feed "$work\feed.json" --config "$work\installer.toml" --channel stable | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "verify-feed 失败" }
+          Expect (Run "$userDir\uninstall.exe" @("/check-update","`"/feed=$work\feed.json`"")) 0 "签名 feed check-update"
+          $feedText = Get-Content "$work\feed.json" -Raw
+          Set-Content "$work\feed-bad.json" ($feedText -replace '1\.1\.0','9.9.9')
+          Expect (Run "$userDir\uninstall.exe" @("/update","/silent","`"/feed=$work\feed-bad.json`"")) 4 "篡改 feed 更新拒绝"
+          Expect (Run "$userDir\uninstall.exe" @("/update","/silent","`"/feed=$work\feed.json`"")) 0 "签名 feed 静默更新"
+          $state = Get-Content "$userDir\.dropkit\state.json" -Raw | ConvertFrom-Json
+          if ($state.version -ne "1.1.0" -or $state.scope -ne "user" -or -not $state.feed_sequence) { throw "更新后 state 不对: $($state | ConvertTo-Json -Compress)" }
+          Write-Host "签名 feed 更新 OK（1.1.0、scope 保留、sequence 记录）"
+          # winget 清单
+          & .\target\release\dropkit.exe winget "$work\installer.toml" --installer $setup --installer-url "https://example.com/V05Setup.exe" --out "$work\winget" | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "winget 生成失败" }
+          $manifests = Get-ChildItem "$work\winget" -Filter *.yaml
+          if ($manifests.Count -ne 3) { throw "winget 清单不是 3 份: $($manifests.Count)" }
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest "$work\winget" | Write-Host
+            Write-Host "winget validate 退出码 $LASTEXITCODE"
+          } else { Write-Host "runner 无 winget，跳过 validate（清单已生成 3 份）" }
+          # 审计日志
+          $audit = "$env:ProgramData\DropKit\audit\com.dropkit.ci-v05.jsonl"
+          if (-not (Test-Path $audit)) { throw "machine 审计日志缺失" }
+          $events = Get-Content $audit | ForEach-Object { ($_ | ConvertFrom-Json).event }
+          foreach ($e in @("install_started","install_completed")) {
+            if ($events -notcontains $e) { throw "审计缺事件 $e（有: $($events -join ',')）" }
+          }
+          Write-Host "审计日志 OK（$($events.Count) 条事件）"
+          # 卸载 user 不影响 machine；keep-user-data
+          Set-Content "$userDir\user-data.txt" "mine"
+          Expect (Run "$userDir\uninstall.exe" @("/uninstall","/silent","/keep-user-data")) 0 "user 范围卸载 keep-user-data"
+          if (-not (Test-Path "$userDir\user-data.txt")) { throw "keep-user-data 未保留用户文件" }
+          if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05") { throw "HKCU 登记残留" }
+          if (-not (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05")) { throw "machine 登记被误删" }
+          if ((Get-Service DropKitCiV05).Status -ne "Running") { throw "machine 服务被影响" }
+          Write-Host "双范围卸载隔离 OK"
+          # 卸载 machine 零残留（服务/防火墙/PATH/登记）
+          Expect (Run "$machineDir\uninstall.exe" @("/uninstall","/silent")) 0 "machine 范围卸载"
+          Start-Sleep -Seconds 3
+          if (Get-Service DropKitCiV05 -ErrorAction SilentlyContinue) { throw "服务残留" }
+          netsh advfirewall firewall show rule name="DropKit:com.dropkit.ci-v05:V05 App" | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "防火墙规则残留" }
+          $pathVal = (Get-ItemProperty $envKey).Path
+          if ($pathVal -like "*$machineDir*") { throw "PATH 段残留" }
+          if (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.dropkit.ci-v05") { throw "HKLM 登记残留" }
+          Write-Host "machine 卸载零残留 OK（服务/防火墙/PATH/登记）"
+          # passive（回退向导，只进度自动完成）
+          $env:DROPKIT_FORCE_FALLBACK = "1"
+          Expect (Run $setup @("/passive","/scope=user","`"/dir=$userDir`"")) 0 "passive 安装"
+          $env:DROPKIT_FORCE_FALLBACK = $null
+          Expect (Run "$userDir\uninstall.exe" @("/uninstall","/silent")) 0 "passive 后卸载"
+          Write-Host "v0.5 真机用例全部通过"
+
+
       - name: GUI 诊断信息（协调进程日志/前端日志/运行时注册表）
         if: always()
         run: |
@@ -1690,3 +1889,41 @@ jobs:
           name: dropkit-install-logs
           path: ${{ runner.temp }}\*.log
           if-no-files-found: ignore
+
+  windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: cargo test（ARM64 原生）
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo test 失败，退出码 $LASTEXITCODE" }
+      - name: cargo build --release（ARM64 原生）
+        run: |
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败，退出码 $LASTEXITCODE" }
+          foreach ($exe in @("target\release\dropkit.exe", "target\release\dropkit-stub.exe")) {
+            Write-Host "$exe  $((Get-Item $exe).Length) bytes"
+          }
+      - name: 示例包双范围静默装卸（ARM64）
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $setup = Join-Path $env:RUNNER_TEMP "HelloSetup-arm64.exe"
+          $cfgDir = Join-Path $env:RUNNER_TEMP "hello-arm64"
+          Copy-Item -Recurse examples\hello-app $cfgDir
+          (Get-Content "$cfgDir\installer.toml" -Raw) -replace '(?m)^(main_exe.*)$', "`$1`narch = `"arm64`"" | Set-Content "$cfgDir\installer.toml"
+          .\target\release\dropkit.exe build "$cfgDir\installer.toml" --stub target\release\dropkit-stub.exe --out $setup
+          if ($LASTEXITCODE -ne 0) { throw "ARM64 打包失败" }
+          $dir = Join-Path $env:RUNNER_TEMP "HelloAppArm64"
+          $p = Start-Process $setup -Wait -PassThru -ArgumentList @("/silent", "`"/dir=$dir`"")
+          if ($p.ExitCode -ne 0) { throw "ARM64 静默安装失败，退出码 $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $dir "hello.txt"))) { throw "ARM64 安装文件缺失" }
+          $p = Start-Process (Join-Path $dir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
+          if ($p.ExitCode -ne 0) { throw "ARM64 卸载失败，退出码 $($p.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir) { throw "ARM64 卸载后残留" }
+          Write-Host "ARM64 静默装卸零残留 OK"

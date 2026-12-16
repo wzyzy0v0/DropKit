@@ -18,7 +18,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// theirs in `hello`, the coordinator answers with the intersection in
 /// `init`; unknown capabilities are ignored on both sides so newer and
 /// older front ends/workers can be mixed without breaking.
-pub const KNOWN_CAPABILITIES: [&str; 7] = [
+pub const KNOWN_CAPABILITIES: [&str; 11] = [
     "components",
     "license",
     "shortcuts",
@@ -26,6 +26,10 @@ pub const KNOWN_CAPABILITIES: [&str; 7] = [
     "log",
     "custom-pages",
     "update",
+    "scope",
+    "repair",
+    "i18n",
+    "passive",
 ];
 
 /// Intersection of two capability lists, in [`KNOWN_CAPABILITIES`]
@@ -64,6 +68,10 @@ pub struct InstallRequest {
     /// older front ends; the engine then uses page defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub answers: BTreeMap<String, AnswerValue>,
+    /// Chosen install scope ("user"/"machine"); empty from older
+    /// front ends, coordinator then resolves the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -101,6 +109,10 @@ pub enum Inbound {
         dir: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feed: Option<String>,
+    },
+    Repair {
+        #[serde(default)]
+        dir: String,
     },
     Cancel,
     /// A message type this version does not know. Ignored by receivers
@@ -150,6 +162,10 @@ pub struct InitUpdate {
     /// user to close it before updating.
     #[serde(default, skip_serializing_if = "is_false")]
     pub running_app: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mandatory: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -258,6 +274,27 @@ pub enum Outbound {
         /// Update offer (mode `"update"` only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         update: Option<InitUpdate>,
+        /// Package scope policy: machine/user/both.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        scope_policy: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        default_scope: String,
+        /// Scopes with an existing install, e.g. ["machine","user"].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        existing_scopes: Vec<String>,
+        /// Default directories per scope for the scope page.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        machine_dir: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user_dir: String,
+        /// Resolved wizard language (BCP 47) and direction.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        language: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        rtl: bool,
+        /// Passive mode: progress only, auto-start, no finish page.
+        #[serde(default, skip_serializing_if = "is_false")]
+        passive: bool,
     },
     Progress {
         percent: u8,
@@ -291,7 +328,7 @@ impl Inbound {
         let value: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| Error::InvalidArgs(format!("bad protocol message: {e}")))?;
         match value.get("type").and_then(|t| t.as_str()) {
-            Some("hello" | "install" | "uninstall" | "update" | "cancel") => {
+            Some("hello" | "install" | "uninstall" | "update" | "repair" | "cancel") => {
                 serde_json::from_value(value)
                     .map_err(|e| Error::InvalidArgs(format!("bad protocol message: {e}")))
             }
@@ -407,9 +444,9 @@ pub fn init_message_with_capabilities(
                     title: if c.title.is_empty() {
                         c.id.clone()
                     } else {
-                        c.title.clone()
+                        c.title.default_text().to_string()
                     },
-                    description: c.description.clone(),
+                    description: c.description.default_text().to_string(),
                     required: c.required,
                     default: defaults.contains(&c.id),
                     size_bytes: manifest
@@ -423,7 +460,16 @@ pub fn init_message_with_capabilities(
         },
         default_dir: default_dir.to_string_lossy().into_owned(),
         install_size_bytes: manifest.files.iter().map(|f| f.size).sum(),
-        strings: spec.strings.clone(),
+        strings: {
+            let mut merged = manifest.locales.clone();
+            for (lang, table) in &spec.strings {
+                merged
+                    .entry(lang.clone())
+                    .or_default()
+                    .extend(table.clone());
+            }
+            merged
+        },
         custom_pages: spec
             .ui
             .pages
@@ -433,9 +479,9 @@ pub fn init_message_with_capabilities(
                 title: if page.title.is_empty() {
                     page.id.clone()
                 } else {
-                    page.title.clone()
+                    page.title.default_text().to_string()
                 },
-                body: page.body.clone(),
+                body: page.body.default_text().to_string(),
                 kind: match page.kind {
                     CustomPageKind::Info => "info",
                     CustomPageKind::Text => "text",
@@ -444,7 +490,11 @@ pub fn init_message_with_capabilities(
                 }
                 .to_string(),
                 required: page.required,
-                placeholder: page.placeholder.clone().unwrap_or_default(),
+                placeholder: page
+                    .placeholder
+                    .as_ref()
+                    .map(|p| p.default_text().to_string())
+                    .unwrap_or_default(),
                 default_value: page.default.clone().unwrap_or_default(),
                 options: page
                     .options
@@ -454,9 +504,9 @@ pub fn init_message_with_capabilities(
                         label: if option.label.is_empty() {
                             option.id.clone()
                         } else {
-                            option.label.clone()
+                            option.label.default_text().to_string()
                         },
-                        description: option.description.clone(),
+                        description: option.description.default_text().to_string(),
                         default: option.default,
                     })
                     .collect(),
@@ -466,6 +516,24 @@ pub fn init_message_with_capabilities(
         mode: "install".into(),
         existing_version: String::new(),
         update: None,
+        scope_policy: match spec.app.scope {
+            crate::config::ScopePolicy::Machine => "machine",
+            crate::config::ScopePolicy::User => "user",
+            crate::config::ScopePolicy::Both => "both",
+        }
+        .to_string(),
+        default_scope: spec
+            .app
+            .default_scope
+            .unwrap_or(crate::config::InstallScope::User)
+            .as_str()
+            .to_string(),
+        existing_scopes: Vec::new(),
+        machine_dir: String::new(),
+        user_dir: String::new(),
+        language: String::new(),
+        rtl: false,
+        passive: false,
     }
 }
 
@@ -547,12 +615,105 @@ pub fn uninstall_init_message(
         components: Vec::new(),
         default_dir: install_dir.to_string_lossy().into_owned(),
         install_size_bytes,
-        strings: spec.strings.clone(),
+        strings: {
+            let mut merged = manifest.locales.clone();
+            for (lang, table) in &spec.strings {
+                merged
+                    .entry(lang.clone())
+                    .or_default()
+                    .extend(table.clone());
+            }
+            merged
+        },
         custom_pages: Vec::new(),
         min_progress_ms: spec.ui.min_progress_ms,
         mode: "uninstall".into(),
         existing_version: String::new(),
         update: None,
+        scope_policy: match spec.app.scope {
+            crate::config::ScopePolicy::Machine => "machine",
+            crate::config::ScopePolicy::User => "user",
+            crate::config::ScopePolicy::Both => "both",
+        }
+        .to_string(),
+        default_scope: state.scope.as_str().to_string(),
+        existing_scopes: vec![state.scope.as_str().to_string()],
+        machine_dir: String::new(),
+        user_dir: String::new(),
+        language: state.language.clone(),
+        rtl: crate::i18n::is_rtl(&state.language),
+        passive: false,
+    }
+}
+
+/// Init message for the repair wizard (confirm -> progress -> done).
+pub fn repair_init_message(
+    manifest: &Manifest,
+    state: &crate::journal::InstalledState,
+    install_dir: &Path,
+    capabilities: &[String],
+) -> Outbound {
+    let mut init = uninstall_init_message(manifest, state, install_dir, capabilities);
+    if let Outbound::Init { mode, app, .. } = &mut init {
+        *mode = "repair".into();
+        app.version = manifest.spec.app.version.clone();
+        app.main_exe = manifest.spec.app.main_exe.clone().unwrap_or_default();
+    }
+    init
+}
+
+/// Apply the resolved language to an init message: localized
+/// component/page text and the per-language license.
+pub fn apply_init_language(manifest: &Manifest, init: &mut Outbound, language: &str) {
+    let spec = &manifest.spec;
+    if let Outbound::Init {
+        components,
+        custom_pages,
+        license_text,
+        language: field,
+        rtl,
+        ..
+    } = init
+    {
+        *field = language.to_string();
+        *rtl = crate::i18n::is_rtl(language);
+        for component in components.iter_mut() {
+            if let Some(def) = spec.components.iter().find(|c| c.id == component.id) {
+                if !def.title.is_empty() {
+                    component.title = def.title.resolve(language).to_string();
+                }
+                component.description = def.description.resolve(language).to_string();
+            }
+        }
+        for page in custom_pages.iter_mut() {
+            if let Some(def) = spec.ui.pages.iter().find(|p| p.id == page.id) {
+                if !def.title.is_empty() {
+                    page.title = def.title.resolve(language).to_string();
+                }
+                page.body = def.body.resolve(language).to_string();
+                if let Some(placeholder) = &def.placeholder {
+                    page.placeholder = placeholder.resolve(language).to_string();
+                }
+                for option in page.options.iter_mut() {
+                    if let Some(def_option) = def.options.iter().find(|o| o.id == option.id) {
+                        if !def_option.label.is_empty() {
+                            option.label = def_option.label.resolve(language).to_string();
+                        }
+                        option.description = def_option.description.resolve(language).to_string();
+                    }
+                }
+            }
+        }
+        if let Some(text) = manifest.license_texts.get(language).or_else(|| {
+            let primary = language.split('-').next().unwrap_or(language);
+            manifest
+                .license_texts
+                .iter()
+                .find(|(k, _)| k.split('-').next() == Some(primary))
+                .map(|(_, v)| v)
+        }) {
+            *license_text = text.clone();
+        }
     }
 }
 
@@ -750,6 +911,8 @@ welcome_title = "欢迎"
             license_text: Some("license body".into()),
             icon: None,
             uninstaller_stub: None,
+            license_texts: Default::default(),
+            locales: Default::default(),
         };
         let init = init_message(&manifest, Path::new(r"C:\Program Files\Hello"));
         let line = init.to_json_line();
@@ -769,6 +932,7 @@ welcome_title = "欢迎"
                 mode,
                 existing_version,
                 update,
+                ..
             } => {
                 assert!(existing_version.is_empty());
                 assert!(update.is_none());

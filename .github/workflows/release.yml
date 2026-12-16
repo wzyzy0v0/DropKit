@@ -1,5 +1,5 @@
-# DropKit 正式发布：构建图形打包器、打包 CLI 与示例安装包，
-# 生成 SHA256SUMS 后上传到对应版本的 GitHub Release。
+# DropKit 正式发布：双架构（x64 / ARM64）构建图形打包器、打包 CLI 与
+# 示例安装包，合并 SHA256SUMS 后上传到对应版本的 GitHub Release。
 name: release
 
 on:
@@ -8,7 +8,7 @@ on:
       tag:
         description: 发布标签
         required: true
-        default: v0.1.1
+        default: v0.5.0
 
 permissions:
   contents: write
@@ -18,8 +18,18 @@ defaults:
     shell: pwsh
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rid: win-x64
+            runner: windows-latest
+          - arch: arm64
+            rid: win-arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -32,24 +42,28 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: 构建引擎、CLI 与前端
+      - name: 构建引擎、CLI 与前端（${{ matrix.rid }}）
         run: |
           cargo build --release --workspace
           if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
-          dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r win-x64 --self-contained false -o ui\publish
+          dotnet publish ui\DropKit.UI\DropKit.UI.csproj -c Release -r ${{ matrix.rid }} --self-contained false -o ui\publish
           if ($LASTEXITCODE -ne 0) { throw "WinUI 前端发布失败" }
-          dotnet publish ui\DropKit.Builder\DropKit.Builder.csproj -c Release -r win-x64 --self-contained false -o ui\builder-publish
+          dotnet publish ui\DropKit.Builder\DropKit.Builder.csproj -c Release -r ${{ matrix.rid }} --self-contained false -o ui\builder-publish
           if ($LASTEXITCODE -ne 0) { throw "图形打包器发布失败" }
           Copy-Item target\release\dropkit.exe ui\builder-publish\
           Copy-Item target\release\dropkit-stub.exe ui\builder-publish\
           New-Item -ItemType Directory -Force ui\builder-publish\ui | Out-Null
           Copy-Item -Recurse -Force ui\publish\* ui\builder-publish\ui\
 
-      - name: 自签发布资产并验证
+      - name: 自签发布资产并验证（${{ matrix.rid }}）
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\${{ matrix.arch }}\signtool.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
           if (-not $signtool) { throw "找不到 signtool.exe（Windows SDK）" }
           # 自签证书只在本次 CI 运行内生成，私钥不落仓库；CN 注明自签，不冒充受信任证书。
           $cert = New-SelfSignedCertificate -Type CodeSigningCert `
@@ -64,20 +78,27 @@ jobs:
             $version = "${{ inputs.tag }}".TrimStart("v")
             $out = Join-Path $env:RUNNER_TEMP "release-assets"
             New-Item -ItemType Directory -Force $out | Out-Null
-            .\target\release\dropkit.exe build examples\hello-app\installer.toml --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out (Join-Path $out "HelloSetup.exe") --signtool $signtool.FullName --cert-thumbprint $cert.Thumbprint
+            $cfgDir = Join-Path $env:RUNNER_TEMP "hello-release"
+            Copy-Item -Recurse examples\hello-app $cfgDir
+            if ("${{ matrix.arch }}" -eq "arm64") {
+              (Get-Content "$cfgDir\installer.toml" -Raw) -replace '(?m)^(main_exe.*)$', "`$1`narch = `"arm64`"" | Set-Content "$cfgDir\installer.toml"
+            }
+            .\target\release\dropkit.exe build "$cfgDir\installer.toml" --stub target\release\dropkit-stub.exe --ui-dir ui\publish --out (Join-Path $out "HelloSetup-${{ matrix.rid }}.exe") --signtool $signtool.FullName --cert-thumbprint $cert.Thumbprint
             if ($LASTEXITCODE -ne 0) { throw "示例安装包签名打包失败" }
-            Copy-Item target\release\dropkit.exe (Join-Path $out "dropkit.exe")
-            foreach ($exe in @((Join-Path $out "HelloSetup.exe"), (Join-Path $out "dropkit.exe"), "ui\builder-publish\DropKit.Builder.exe")) {
+            Copy-Item target\release\dropkit.exe (Join-Path $out "dropkit-${{ matrix.rid }}.exe")
+            Copy-Item target\release\dropkit-stub.exe (Join-Path $out "dropkit-stub-${{ matrix.rid }}.exe")
+            Compress-Archive -Path ui\builder-publish\* -DestinationPath (Join-Path $out "DropKit-Builder-v$version-${{ matrix.rid }}.zip") -Force
+            foreach ($exe in @((Join-Path $out "HelloSetup-${{ matrix.rid }}.exe"), (Join-Path $out "dropkit-${{ matrix.rid }}.exe"), "ui\builder-publish\DropKit.Builder.exe")) {
               $sig = Get-AuthenticodeSignature $exe
               Write-Host "$exe 签名状态: $($sig.Status)，签名者: $($sig.SignerCertificate.Subject)"
               if (-not $sig.SignerCertificate) { throw "无签名: $exe" }
               if ($sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "签名者指纹不一致: $exe" }
             }
-            $inspect = .\target\release\dropkit.exe inspect (Join-Path $out "HelloSetup.exe") | Out-String
+            $inspect = .\target\release\dropkit.exe inspect (Join-Path $out "HelloSetup-${{ matrix.rid }}.exe") | Out-String
             Write-Host $inspect
             if ($inspect -notmatch "signed: yes") { throw "inspect 未报已签名（footer 解析异常）" }
             $dir = Join-Path $env:RUNNER_TEMP "HelloAppRelease"
-            $p = Start-Process (Join-Path $out "HelloSetup.exe") -Wait -PassThru -ArgumentList @("/silent", "`"/dir=$dir`"")
+            $p = Start-Process (Join-Path $out "HelloSetup-${{ matrix.rid }}.exe") -Wait -PassThru -ArgumentList @("/silent", "`"/dir=$dir`"")
             if ($p.ExitCode -ne 0) { throw "签名包静默安装失败，退出码 $($p.ExitCode)" }
             if (-not (Test-Path (Join-Path $dir "hello.txt"))) { throw "签名包安装文件缺失" }
             $p = Start-Process (Join-Path $dir "uninstall.exe") -Wait -PassThru -ArgumentList @("/silent")
@@ -85,17 +106,36 @@ jobs:
             $deadline = (Get-Date).AddSeconds(60)
             while ((Test-Path $dir) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
             if (Test-Path $dir) { throw "签名包卸载后文件夹残留" }
-            Write-Host "自签验证 OK：三件资产已签名、footer 可读、静默安装卸载零残留"
-            "ASSET_DIR=$out" >> $env:GITHUB_ENV
-            "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+            Write-Host "自签验证 OK（${{ matrix.rid }}）：资产已签名、footer 可读、静默安装卸载零残留"
+            Get-ChildItem $out | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
           } finally {
             Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
           }
 
-      - name: 组装发布资产
+      - name: 上传架构资产
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: ${{ runner.temp }}\release-assets\*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 合并双架构资产并生成 SHA256SUMS
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}\all-assets
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS
         run: |
-          $out = $env:ASSET_DIR
-          Compress-Archive -Path ui\builder-publish\* -DestinationPath (Join-Path $out "DropKit-Builder-v$env:RELEASE_VERSION-win-x64.zip") -Force
+          $out = Join-Path $env:RUNNER_TEMP "all-assets"
           $lines = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
@@ -103,6 +143,7 @@ jobs:
           $lines | Set-Content (Join-Path $out "SHA256SUMS") -Encoding ascii
           Get-ChildItem $out | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
           Get-Content (Join-Path $out "SHA256SUMS")
+          "ASSET_DIR=$out" >> $env:GITHUB_ENV
 
       - name: 创建或更新 Release 并上传资产
         env:

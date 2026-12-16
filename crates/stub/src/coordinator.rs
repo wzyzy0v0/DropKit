@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 
 use engine::config::{ShortcutLocation, UiMode};
 use engine::protocol::{
-    coordinator_capabilities, install_init_message, negotiate_capabilities, pipe_name, random_hex,
-    set_init_icon_display_path, set_init_icon_path, uninstall_init_message, update_init_message,
-    Inbound, InitUpdate, Outbound,
+    apply_init_language, coordinator_capabilities, install_init_message, negotiate_capabilities,
+    pipe_name, random_hex, repair_init_message, set_init_icon_display_path, set_init_icon_path,
+    uninstall_init_message, update_init_message, Inbound, InitUpdate, Outbound,
 };
-use engine::{resolve_install_dir, ExitCode, InstalledState, InstallerArgs, Package, Platform};
+use engine::{
+    default_install_dir_for_scope, detect_existing_installs, resolve_install_dir, resolve_scope,
+    ExitCode, InstallScope, InstalledState, InstallerArgs, Package, Platform,
+};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
@@ -78,6 +81,10 @@ pub enum GuiMode {
         feed: Option<String>,
         update: InitUpdate,
     },
+    Repair {
+        dir: std::path::PathBuf,
+        state: InstalledState,
+    },
 }
 
 impl GuiMode {
@@ -89,6 +96,108 @@ impl GuiMode {
     }
     fn is_install(&self) -> bool {
         matches!(self, GuiMode::Install { .. })
+    }
+    fn is_repair(&self) -> bool {
+        matches!(self, GuiMode::Repair { .. })
+    }
+    fn state(&self) -> Option<&InstalledState> {
+        match self {
+            GuiMode::Uninstall { state, .. }
+            | GuiMode::Update { state, .. }
+            | GuiMode::Repair { state, .. } => Some(state),
+            GuiMode::Install { .. } => None,
+        }
+    }
+}
+
+/// Resolved wizard language: /lang > state > system > package
+/// default > en-US, matched against built-ins + shipped locales.
+fn wizard_language(
+    package: &Package,
+    platform: &dyn Platform,
+    args: &InstallerArgs,
+    mode: &GuiMode,
+) -> String {
+    let spec = &package.manifest.spec;
+    let mut available = vec!["zh-CN".to_string(), "en-US".to_string()];
+    for lang in package.manifest.locales.keys().chain(spec.strings.keys()) {
+        if !available.contains(lang) {
+            available.push(lang.clone());
+        }
+    }
+    engine::i18n::select_language(
+        args.lang.as_deref(),
+        mode.state()
+            .map(|s| s.language.as_str())
+            .filter(|s| !s.is_empty()),
+        platform.system_language().as_deref(),
+        spec.ui.default_language.as_deref(),
+        &available,
+    )
+}
+
+/// Fill scope/language/passive fields on an init message.
+fn enrich_init(
+    package: &Package,
+    platform: &dyn Platform,
+    args: &InstallerArgs,
+    mode: &GuiMode,
+    init: &mut Outbound,
+) {
+    let spec = &package.manifest.spec;
+    let language = wizard_language(package, platform, args, mode);
+    apply_init_language(&package.manifest, init, &language);
+    if let Outbound::Init {
+        existing_scopes,
+        machine_dir,
+        user_dir,
+        passive,
+        default_scope,
+        ..
+    } = init
+    {
+        *passive = args.passive;
+        *machine_dir = default_install_dir_for_scope(spec, platform, InstallScope::Machine)
+            .to_string_lossy()
+            .into_owned();
+        *user_dir = default_install_dir_for_scope(spec, platform, InstallScope::User)
+            .to_string_lossy()
+            .into_owned();
+        let existing = detect_existing_installs(spec, platform);
+        *existing_scopes = existing
+            .iter()
+            .map(|e| e.scope.as_str().to_string())
+            .collect();
+        if let Some(scope) = args.scope {
+            *default_scope = scope.as_str().to_string();
+        } else if mode.is_install() {
+            if let Ok(scope) = resolve_scope(spec, None, &existing, true) {
+                *default_scope = scope.as_str().to_string();
+            }
+        }
+    }
+}
+
+/// Scope a worker command runs under (elevation decision).
+fn command_scope(
+    package: &Package,
+    platform: &dyn Platform,
+    mode: &GuiMode,
+    command: &Inbound,
+) -> InstallScope {
+    match command {
+        Inbound::Install { options } => {
+            if let Some(scope) = InstallScope::parse(&options.scope) {
+                return scope;
+            }
+            let spec = &package.manifest.spec;
+            resolve_scope(spec, None, &detect_existing_installs(spec, platform), true)
+                .unwrap_or(InstallScope::Machine)
+        }
+        _ => mode
+            .state()
+            .map(|s| s.scope)
+            .unwrap_or(InstallScope::Machine),
     }
 }
 
@@ -113,7 +222,9 @@ pub fn run_gui(
 
     let spec = package.manifest.spec.clone();
     let default_dir = match &mode {
-        GuiMode::Uninstall { dir, .. } | GuiMode::Update { dir, .. } => dir.clone(),
+        GuiMode::Uninstall { dir, .. }
+        | GuiMode::Update { dir, .. }
+        | GuiMode::Repair { dir, .. } => dir.clone(),
         GuiMode::Install { .. } => resolve_install_dir(&spec, platform, args.dir.as_deref()),
     };
     let force_fallback = std::env::var("DROPKIT_FORCE_FALLBACK")
@@ -159,7 +270,7 @@ pub fn run_gui(
         }
     }
 
-    run_fallback(&mut package, args, &default_dir, &mode, logger)
+    run_fallback(&mut package, platform, args, &default_dir, &mode, logger)
 }
 
 enum WinuiOutcome {
@@ -292,6 +403,9 @@ fn run_winui(
         GuiMode::Update {
             dir, state, update, ..
         } => update_init_message(&package.manifest, state, dir, &capabilities, update.clone()),
+        GuiMode::Repair { dir, state } => {
+            repair_init_message(&package.manifest, state, dir, &capabilities)
+        }
         GuiMode::Install { existing_version } => install_init_message(
             &package.manifest,
             default_dir,
@@ -299,6 +413,7 @@ fn run_winui(
             existing_version.as_deref(),
         ),
     };
+    enrich_init(package, platform, args, mode, &mut init);
     apply_component_preselection(&mut init, args);
     if let Some(icon_path) = &icon_path {
         set_init_icon_path(&mut init, icon_path);
@@ -339,6 +454,11 @@ fn run_winui(
                         feed,
                     });
                 }
+                Ok(Inbound::Repair { .. }) if mode.is_repair() => {
+                    break Some(Inbound::Repair {
+                        dir: default_dir.to_string_lossy().into_owned(),
+                    });
+                }
                 Ok(Inbound::Cancel) => break None,
                 Ok(_) => continue,
                 Err(_) => continue,
@@ -359,7 +479,8 @@ fn run_winui(
     };
 
     let mut frontend_gone = false;
-    let code = run_worker_command(platform, &command, logger, &mut |event| {
+    let scope = command_scope(package, platform, mode, &command);
+    let code = run_worker_command(platform, &command, scope, logger, &mut |event| {
         if !frontend_gone && conn.write_line(&event.to_json_line()).is_err() {
             frontend_gone = true;
         }
@@ -382,12 +503,14 @@ fn apply_component_preselection(init: &mut Outbound, args: &InstallerArgs) {
 
 fn run_fallback(
     package: &mut Package,
+    platform: &dyn Platform,
     args: &InstallerArgs,
     default_dir: &Path,
     mode: &GuiMode,
     mut logger: Logger,
 ) -> i32 {
-    let lang = system_lang();
+    let language = wizard_language(package, platform, args, mode);
+    let lang = language.as_str();
     let mut init = match mode {
         GuiMode::Uninstall { dir, state } => {
             uninstall_init_message(&package.manifest, state, dir, &coordinator_capabilities())
@@ -401,6 +524,9 @@ fn run_fallback(
             &coordinator_capabilities(),
             update.clone(),
         ),
+        GuiMode::Repair { dir, state } => {
+            repair_init_message(&package.manifest, state, dir, &coordinator_capabilities())
+        }
         GuiMode::Install { existing_version } => install_init_message(
             &package.manifest,
             default_dir,
@@ -408,6 +534,7 @@ fn run_fallback(
             existing_version.as_deref(),
         ),
     };
+    enrich_init(package, platform, args, mode, &mut init);
     let spec = package.manifest.spec.clone();
     apply_component_preselection(&mut init, args);
     let (components, license_text, install_size_bytes, custom_pages) = match &init {
@@ -435,7 +562,9 @@ fn run_fallback(
     let icon_temp = std::env::temp_dir().join("DropKit").join(random_hex(8));
     let icon_path = package.extract_icon(&icon_temp).ok().flatten();
     let (app_name, version, publisher) = match mode {
-        GuiMode::Uninstall { state, .. } | GuiMode::Update { state, .. } => (
+        GuiMode::Uninstall { state, .. }
+        | GuiMode::Update { state, .. }
+        | GuiMode::Repair { state, .. } => (
             state.name.clone(),
             state.version.clone(),
             state.publisher.clone(),
@@ -451,7 +580,7 @@ fn run_fallback(
             (existing_version.clone().unwrap_or_default(), None)
         }
         GuiMode::Update { update, .. } => (String::new(), Some(update.clone())),
-        GuiMode::Uninstall { .. } => (String::new(), None),
+        GuiMode::Uninstall { .. } | GuiMode::Repair { .. } => (String::new(), None),
     };
     let data = WizardData {
         app_name,
@@ -462,7 +591,13 @@ fn run_fallback(
         default_dir: default_dir.to_string_lossy().into_owned(),
         install_size_bytes,
         main_exe: spec.app.main_exe.clone().unwrap_or_default(),
-        strings: crate::strings::resolve(&spec.strings, lang),
+        strings: crate::strings::resolve(
+            &match &init {
+                Outbound::Init { strings, .. } => strings.clone(),
+                _ => spec.strings.clone(),
+            },
+            lang,
+        ),
         lang: lang.to_string(),
         has_desktop_shortcut: spec
             .shortcuts
@@ -480,8 +615,25 @@ fn run_fallback(
         mode: match mode {
             GuiMode::Uninstall { .. } => WizardMode::Uninstall,
             GuiMode::Update { .. } => WizardMode::Update,
+            GuiMode::Repair { .. } => WizardMode::Repair,
             GuiMode::Install { .. } => WizardMode::Install,
         },
+        scope_policy: match &init {
+            Outbound::Init { scope_policy, .. } => scope_policy.clone(),
+            _ => String::new(),
+        },
+        default_scope: match &init {
+            Outbound::Init { default_scope, .. } => default_scope.clone(),
+            _ => String::new(),
+        },
+        machine_dir: default_install_dir_for_scope(&spec, platform, InstallScope::Machine)
+            .to_string_lossy()
+            .into_owned(),
+        user_dir: default_install_dir_for_scope(&spec, platform, InstallScope::User)
+            .to_string_lossy()
+            .into_owned(),
+        passive: args.passive,
+        rtl: engine::i18n::is_rtl(lang),
     };
     let allow_downgrade = args.allow_downgrade;
     let uninstall_dir = default_dir.to_string_lossy().into_owned();
@@ -492,6 +644,10 @@ fn run_fallback(
     // The wizard runs the work closure on a thread, so the closure
     // captures owned data: a fresh platform handle and the log path.
     let log_path = args.log.clone();
+    let fallback_scope = match mode {
+        GuiMode::Install { .. } => None,
+        _ => mode.state().map(|s| s.scope),
+    };
     let code = run_wizard(
         data,
         Box::new(move |request: WizardRequest, tx: Sender<Outbound>| {
@@ -508,6 +664,9 @@ fn run_fallback(
                     dir: uninstall_dir.clone(),
                     feed: update_feed.clone(),
                 },
+                WizardRequest::Repair => Inbound::Repair {
+                    dir: uninstall_dir.clone(),
+                },
             };
             let platform = engine::default_platform();
             let mut logger = Logger {
@@ -515,9 +674,21 @@ fn run_fallback(
                     .as_ref()
                     .and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok()),
             };
-            let code = run_worker_command(platform.as_ref(), &command, &mut logger, &mut |event| {
-                let _ = tx.send(event.clone());
-            });
+            let scope = fallback_scope
+                .or_else(|| match &command {
+                    Inbound::Install { options } => InstallScope::parse(&options.scope),
+                    _ => None,
+                })
+                .unwrap_or(InstallScope::Machine);
+            let code = run_worker_command(
+                platform.as_ref(),
+                &command,
+                scope,
+                &mut logger,
+                &mut |event| {
+                    let _ = tx.send(event.clone());
+                },
+            );
             let _ = code; // terminal event already carried the exit code
         }),
     );
@@ -533,6 +704,7 @@ fn run_fallback(
 fn run_worker_command(
     platform: &dyn Platform,
     command: &Inbound,
+    scope: InstallScope,
     logger: &mut Logger,
     on_event: &mut dyn FnMut(&Outbound),
 ) -> i32 {
@@ -565,9 +737,31 @@ fn run_worker_command(
     // Elevation blocks until the worker exits (UAC prompt included), so
     // it runs on a scoped thread while this thread serves the pipe.
     let (elevate_tx, elevate_rx) = std::sync::mpsc::channel::<engine::Result<i32>>();
-    let code = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = platform.elevate_with_args(&worker_args);
+    let elevate = scope == InstallScope::Machine && !platform.is_admin();
+    let code = std::thread::scope(|thread_scope| {
+        thread_scope.spawn(|| {
+            // User scope (or already-admin) workers run as a plain
+            // child process: no UAC prompt, same pipe protocol.
+            let result = if elevate {
+                platform.elevate_with_args(&worker_args)
+            } else {
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        Command::new(exe)
+                            .args(&worker_args)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .map(|status| status.code().unwrap_or(1))
+                            .map_err(engine::Error::from)
+                    }
+                    Err(e) => Err(engine::Error::from(e)),
+                }
+            };
             let _ = elevate_tx.send(result);
         });
 

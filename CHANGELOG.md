@@ -1,5 +1,19 @@
 # 更新说明
 
+## v0.5.0（2026-12-16）
+
+- 安装范围：`[app] scope = "machine" | "user" | "both"`。用户范围装到 `%LocalAppData%\Programs`、HKCU 与用户桌面/开始菜单，全程免提权；系统范围行为不变；双范围向导有选择页、命令行 `/scope=`，两份可并存、卸载互不影响。旧配置不写 scope 仍为系统范围。
+- ARM64：引擎、stub、WinUI 前端与打包器双架构构建与发布；`[app] arch` 打包时校验 PE 架构，更新 feed 按架构分发，依赖检测按原生架构。
+- 更新 feed Ed25519 签名：`dropkit keygen` 生成钥匙，公钥进 `[update]`，`dropkit feed --sign-key` 签名发布（合并旧 feed、序号防回放、过期拒绝），客户端验签不过退出 4 且不下载；`dropkit verify-feed` 离线验。更新通道（`{channel}` 占位符、`/channel=`、偏好记忆）、百分比灰度（install_id 稳定分桶）与强制更新（mandatory / min_supported_version）。
+- winget 清单生成：`dropkit winget` 生成 version / installer / defaultLocale 三份清单，含静默开关、范围映射、返回码与依赖，支持仓库目录布局。
+- 企业静默参数：`/passive`、`/quiet`、`/result-json=`、`/answers=`、`/keep-user-data`、`/lang=`、`/norestart` / `/forcerestart`（3010）、默认日志落点与 `/log-append`。企业部署文档见 docs/企业部署.md。
+- 系统集成：`[[environment]]`、`[[services]]`、`[[firewall_rules]]` 记账进事务与状态，升级增删、卸载零残留、第三方改动不覆盖；同名服务冲突退出 10，`/force-adopt-service` 接管。服务账户密码只经环境变量注入。
+- repair / verify：`/repair` 恢复文件与集成漂移（设置「修改」入口、卸载登记 ModifyPath），`/verify` 只读报告漂移退出 8。
+- 多语言机制：内置中英，`[ui] languages` / `locale_files` 随包带语言，本地化文本内联表，许可按语言，RTL 镜像；`dropkit validate --strict-i18n` 查覆盖率。
+- 审计日志：JSON Lines 按范围落 ProgramData / LocalAppData，轮转与可选哈希链，敏感值不入日志；`dropkit inspect --installed` 只读查看。
+- 受限 hook：`[[hooks]]` 八个阶段，只跑打包程序（无 shell、超时杀树）或写白名单注册表键，required / ignore_failure / run_as 语义齐全，失败退出 9 并回滚。
+- 状态文件 schema 2（范围、架构、语言、install_id、通道、feed 序号、集成记账），旧状态兼容读取。Release 资产双架构并带 SHA256SUMS，仍为自签。
+
 ## v0.2.0（2026-12-16）
 
 - 块级差分增量更新：`dropkit feed` 为大文件生成 256 KiB 块哈希，更新只下载改动块（HTTPS Range / 本地定位读），逐块与整文件验 SHA-256，失败回滚、安装不变。feed 格式向后兼容：旧 feed 无块信息整文件更新，旧客户端读新 feed 忽略块信息整文件下载。`dropkit feed` 新增 `--notes-url` 写更新说明链接。

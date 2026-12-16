@@ -89,6 +89,13 @@ pub struct Manifest {
     /// keeping any Authenticode signature) and in old packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uninstaller_stub: Option<ManifestFile>,
+    /// Per-language license texts; `license_text` remains the
+    /// default-language text for older stubs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub license_texts: std::collections::BTreeMap<String, String>,
+    /// Shipped locale tables: language -> key -> text.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub locales: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// Packed application icon. `file.path` is the name it is written
@@ -257,9 +264,28 @@ pub fn collect_frontend_files(source: &FrontendSource) -> Result<Vec<(PathBuf, S
 /// Read the `[ui] license` text (relative to the config directory) so it
 /// can be embedded in the manifest. `Ok(None)` when not configured.
 pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option<String>> {
-    match &spec.ui.license {
-        None => Ok(None),
-        Some(rel) => {
+    let texts = read_license_texts(spec, base_dir)?;
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    let default_lang = spec.ui.default_language.as_deref().unwrap_or("");
+    Ok(texts
+        .get(default_lang)
+        .or_else(|| texts.get(""))
+        .or_else(|| texts.get("en-US"))
+        .or_else(|| texts.values().next())
+        .cloned())
+}
+
+/// All configured license texts keyed by language ("" = the plain
+/// single-file form).
+pub fn read_license_texts(
+    spec: &InstallerSpec,
+    base_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(license) = &spec.ui.license {
+        for (lang, rel) in license.entries() {
             let path = base_dir.join(rel);
             let text = std::fs::read_to_string(&path).map_err(|e| {
                 Error::Config(vec![format!(
@@ -267,8 +293,101 @@ pub fn read_license_text(spec: &InstallerSpec, base_dir: &Path) -> Result<Option
                     path.display()
                 )])
             })?;
-            Ok(Some(text))
+            out.insert(lang.to_string(), text);
         }
+    }
+    Ok(out)
+}
+
+/// Locale tables shipped with the package: `[ui] locale_files`
+/// (explicit JSON files) plus `[ui] languages` resolved from a
+/// `locales/` directory next to the config, then the repository
+/// `locales/` layout relative to the config's ancestors. Built-in
+/// zh-CN/en-US need no file.
+pub fn read_locales(
+    spec: &InstallerSpec,
+    base_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> {
+    let mut out = std::collections::BTreeMap::new();
+    let load = |path: &Path,
+                out: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    >|
+     -> Result<()> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::Config(vec![format!(
+                "locale file {} cannot be read: {e}",
+                path.display()
+            )])
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            Error::Config(vec![format!(
+                "locale file {} is not valid JSON: {e}",
+                path.display()
+            )])
+        })?;
+        let lang = value
+            .get("lang")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                Error::Config(vec![format!("locale file {} has no lang", path.display())])
+            })?
+            .to_string();
+        let strings = value
+            .get("strings")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                Error::Config(vec![format!(
+                    "locale file {} has no strings",
+                    path.display()
+                )])
+            })?;
+        let table: std::collections::BTreeMap<String, String> = strings
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .collect();
+        out.insert(lang, table);
+        Ok(())
+    };
+    for file in &spec.ui.locale_files {
+        load(&base_dir.join(file), &mut out)?;
+    }
+    for lang in &spec.ui.languages {
+        if lang == "zh-CN" || lang == "en-US" || out.contains_key(lang) {
+            continue;
+        }
+        let candidates = [
+            base_dir.join("locales").join(format!("{lang}.json")),
+            base_dir.join(format!("{lang}.json")),
+        ];
+        match candidates.iter().find(|p| p.exists()) {
+            Some(path) => load(path, &mut out)?,
+            None => {
+                return Err(Error::Config(vec![format!(
+                    "ui.languages includes '{lang}' but no locales/{lang}.json was found next to the config"
+                )]))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// PE Machine field in installer spelling, when `bytes` is a PE.
+pub fn pe_machine_arch(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes(bytes[0x3c..0x40].try_into().ok()?) as usize;
+    if pe_offset + 6 > bytes.len() || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes(bytes[pe_offset + 4..pe_offset + 6].try_into().ok()?);
+    match machine {
+        0x8664 => Some("x64"),
+        0xaa64 => Some("arm64"),
+        0x14c => Some("x86"),
+        _ => None,
     }
 }
 
@@ -340,7 +459,40 @@ pub fn build_package_with_frontend(
 ) -> Result<Vec<u8>> {
     spec.validate()?;
     let collected = collect_files(spec, base_dir)?;
+    spec.validate_collected(
+        &collected
+            .iter()
+            .map(|(_, dest, _)| dest.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    // The stub PE architecture must match the declared payload arch.
+    if spec.app.arch != crate::config::AppArch::Any {
+        if let Some(stub_arch) = pe_machine_arch(stub_bytes) {
+            if stub_arch != spec.app.arch.as_str() {
+                return Err(Error::Config(vec![format!(
+                    "app.arch is {} but the stub is a {stub_arch} PE",
+                    spec.app.arch.as_str()
+                )]));
+            }
+        }
+    }
+    if let Some(source) = frontend {
+        if let Some(stub_arch) = pe_machine_arch(stub_bytes) {
+            let exe_path = source.dir.join(&source.exe);
+            if let Ok(exe_bytes) = std::fs::read(&exe_path) {
+                if let Some(ui_arch) = pe_machine_arch(&exe_bytes) {
+                    if ui_arch != stub_arch {
+                        return Err(Error::Config(vec![format!(
+                            "front-end exe is {ui_arch} but the stub is {stub_arch}"
+                        )]));
+                    }
+                }
+            }
+        }
+    }
     let license_text = read_license_text(spec, base_dir)?;
+    let license_texts = read_license_texts(spec, base_dir)?;
+    let locales = read_locales(spec, base_dir)?;
     let app_icon = read_app_icon(spec, base_dir)?;
     let installer_custom = match &spec.app.installer_icon {
         None => None,
@@ -505,6 +657,7 @@ pub fn build_package_with_frontend(
     // [signing] section names certificate material locations.
     let mut manifest_spec = spec.clone();
     manifest_spec.signing = None;
+    manifest_spec.winget = None;
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         spec: manifest_spec,
@@ -514,6 +667,8 @@ pub fn build_package_with_frontend(
         license_text,
         icon,
         uninstaller_stub,
+        license_texts,
+        locales,
     };
     let manifest_json = serde_json::to_vec(&manifest)
         .map_err(|e| Error::Payload(format!("manifest serialize: {e}")))?;

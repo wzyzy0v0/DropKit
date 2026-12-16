@@ -292,3 +292,114 @@ license = "license.txt"
 - `[autostart]` 启用时 `name` 和 `target` 必填，`target` 必须是相对路径。
 - `[[dependencies]]` 的 `sha256` 如果写了，必须是 64 位十六进制字符串；`action = "install"` 必须同时写 `url` 与 `sha256`；`min_version` 必须是点分数字版本；依赖 `id` 不许重复。
 - 认不出的字段名报错，不默默忽略，免得拼写错误（比如把 `version` 写成 `verison`）到安装时才发现。唯一例外是 `[extensions]` 命名空间，里面任意键值都接受并原样进 manifest。
+
+
+## v0.5 新增字段
+
+### 安装范围与架构（[app]）
+
+- `scope = "machine" | "user" | "both"`：安装范围。`machine` 装到系统目录（Program Files、HKLM、公共桌面/开始菜单，需要管理员）；`user` 装到当前用户（`%LocalAppData%\Programs\<name>`、HKCU、用户桌面/开始菜单，不需要管理员）；`both` 两者可选，向导出现范围选择页，命令行用 `/scope=user|machine`。不写默认 `machine`（旧配置行为不变）。
+- `default_scope = "user" | "machine"`：`scope = "both"` 时的默认选择，不写默认 `user`。两份都已安装且静默运行未给 `/scope` 时退出码 2，不猜。
+- `user_install_dir`：用户范围默认目录，支持 `{LocalAppData}` / `{AppData}` 占位符；`install_dir` 支持 `{ProgramFiles}`。两个占位符不能混用。
+- `arch = "x64" | "arm64" | "any"`：包架构。打包时校验 stub 与前端 exe 的 PE 架构一致（`any` 豁免）；更新 feed 按架构分发。
+- `url`：产品主页，写入卸载登记 `URLInfoAbout` / `HelpLink`。
+- `audit_required = true`：审计日志写失败时操作失败（默认只警告）。
+- `audit_hash_chain = true`：审计日志启用 `prev_hash` 哈希链（默认关）。
+
+本地化文本：组件 `title`/`description`、自定义页 `title`/`body`/`placeholder`、选项 `label`/`description`、快捷方式 `name`、关联/协议 `description`、依赖 `name`、服务 `display_name`/`description`、防火墙 `name` 都可写成内联表，如 `title = { "zh-CN" = "核心", "en-US" = "Core" }`。快捷方式另有可选 `component` 与 `condition`。
+
+### 系统集成
+
+```toml
+[[environment]]
+name = "PATH"          # 环境变量名
+action = "append"      # append / prepend / set（set 会覆盖并在 validate 警告）
+value = "{install_dir}"
+scope = "machine"      # 可选；默认跟随安装范围，用户安装写 machine 段会跳过并警告
+
+[[services]]           # 仅 machine 范围
+name = "MyAppService"
+binary = "service.exe" # 必须是打包文件
+args = ["--service"]
+start = "auto"         # auto / delayed-auto / manual / disabled
+account = "LocalService"  # 可选；自定义账户经 /service-account 注入，密码只经环境变量
+depends_on = ["Tcpip"]
+failure_restart_ms = 5000
+start_after_install = true
+stop_timeout_ms = 10000
+component = "core"     # 可选
+condition = "arch=x64" # 可选
+
+[[firewall_rules]]     # 仅 machine 范围，注册名 DropKit:<app-id>:<name>
+name = "My App"
+direction = "in"       # in / out
+action = "allow"       # allow / block
+protocol = "tcp"       # tcp / udp / any
+local_ports = "8080"   # 与 program 至少给一个
+program = "app.exe"    # 必须是打包文件
+profile = "private"    # domain / private / public / any
+enabled = true
+```
+
+集成全部记账进 `state.json` 并进事务日志：升级时按新配置增删，卸载只摘自己加的环境变量段、只删自己登记的服务与防火墙规则；第三方改动不覆盖。同名服务已存在且非本应用登记时报错（退出码 10），`/force-adopt-service=NAME` 可接管并记审计。
+
+### 受限 hook
+
+```toml
+[[hooks]]
+id = "init-db"
+phase = "post_install"  # pre_install / post_install / pre_uninstall / post_uninstall
+                        # pre_update / post_update / pre_repair / post_repair
+action = "run"          # run / registry_set / registry_delete
+program = "init.exe"    # run：必须是安装目录内的打包文件，不走 shell
+args = ["--init", "{install_dir}"]
+timeout_ms = 30000
+run_as = "elevated"     # elevated（默认）/ user
+required = true         # /disable-hooks 跳过 required hook 时退出码 9
+ignore_failure = false
+# action = "registry_set" 时用 key / value_name / value / value_type
+# （string / expand / dword / qword），范围限本应用的 Classes 与
+# Software\<publisher>\<app> 等白名单键，记账后卸载还原。
+```
+
+占位符：`{install_dir}`、`{app_id}`、`{version}`、`{previous_version}`、`{answer:<页id>}`、`{component:<id>}`。hook 输出捕获上限 64 KiB，超时杀进程树。`run_as = "user"` 在提权进程中会跳过并警告（无法降到交互用户令牌），非提权运行时正常执行。
+
+### 更新签名、通道与灰度（[update]）
+
+```toml
+[update]
+feed_url = "https://example.com/my-app/{channel}/{arch}/feed.json"
+channel = "stable"
+public_key = "<dropkit keygen 打印的 64 位十六进制公钥>"
+require_signature = true
+# 多把钥匙与通道绑定（轮换/分通道）：
+# [[update.keys]]
+# public_key = "<...>"
+# channels = ["beta"]
+```
+
+`feed_url` 支持 `{channel}` 与 `{arch}` 占位符。签名 feed（schema 2）带 `sequence`（单调递增，防回放）、`issued_at`、`expires_at` 与 Ed25519 `signatures`；验签在信任任何字段之前，失败退出码 4 且不下载。release 可带 `arch`、`rollout_percent`（按 install_id 稳定分桶灰度）、`mandatory`、`min_supported_version`（强制更新无视灰度）。旧客户端忽略新字段会直接更新到最高版，灰度只对新客户端生效。
+
+### 多语言（[ui]）
+
+- `default_language = "zh-CN"`：向导默认语言。选择顺序：`/lang=` > 已装状态语言 > 系统语言 > `default_language` > en-US。
+- `languages = ["fr-FR"]`：随包语言，从配置旁 `locales/<lang>.json` 读取；`locale_files = ["i18n/fr.json"]` 显式指定文件。zh-CN / en-US 内置，不用文件。
+- `license` 可写内联表按语言给许可文件：`license = { "zh-CN" = "license-zh.txt", "en-US" = "license.txt" }`。
+- `dropkit validate` 输出各语言文案覆盖率与缺键，`--strict-i18n` 缺键报错。缺键逐键回退 en-US。
+
+### [winget]
+
+```toml
+[winget]
+package_identifier = "Publisher.MyApp"
+license = "MIT"
+short_description = "My App"
+description = "..."
+tags = ["utility"]
+# package_name / publisher / author / moniker / homepage /
+# license_url / copyright / release_notes_url 等可选
+# [[winget.dependencies]]
+# package_identifier = "Microsoft.VCRedist.2022.x64"
+```
+
+`dropkit winget` 据此生成 version / installer / defaultLocale 三份清单。`[winget]` 与 `[signing]` 一样在打包时从 manifest 剥离。

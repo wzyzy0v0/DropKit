@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::config::InstallScope;
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -45,6 +46,28 @@ pub struct InstallerArgs {
     /// when UAC switched to a different admin account.
     pub user_sid: Option<String>,
     pub help: bool,
+    /// Install scope for this run (`/scope=user|machine`).
+    pub scope: Option<InstallScope>,
+    /// Progress-only wizard, no interaction (`/passive`).
+    pub passive: bool,
+    pub norestart: bool,
+    pub forcerestart: bool,
+    pub result_json: Option<PathBuf>,
+    pub log_append: bool,
+    pub lang: Option<String>,
+    pub repair: bool,
+    pub verify: bool,
+    pub keep_user_data: bool,
+    pub answers: Option<PathBuf>,
+    pub disable_hooks: bool,
+    pub force_adopt_services: Vec<String>,
+    /// service name -> account (`/service-account=name=account`)
+    pub service_accounts: Vec<(String, String)>,
+    /// service name -> environment variable holding the password
+    pub service_password_envs: Vec<(String, String)>,
+    /// Update channel for this check/update (`/channel=beta`).
+    pub channel: Option<String>,
+    pub ignore_rollout: bool,
 }
 
 pub const HELP: &str = "\
@@ -54,14 +77,37 @@ Usage: setup.exe [options]
 
   /silent            install without interaction
   /verysilent        same as /silent
-  /dir=PATH          install directory (default: Program Files)
-  /log=PATH          write install log to PATH
+  /quiet             same as /silent
+  /passive           progress only, no interaction, no finish page
+  /scope=user|machine
+                     install for the current user (no administrator
+                     rights) or for all users, when the package allows both
+  /dir=PATH          install directory
+  /log=PATH          write install log to PATH (default: %TEMP%\\DropKit)
+  /log-append        append to the log instead of overwriting
+  /result-json=PATH  write the structured operation result to PATH
+  /lang=xx-YY        wizard language
   /components=a,b    install only these components (plus required ones)
+  /answers=PATH      custom-page answers from a JSON file
   /uninstall         uninstall instead of install
+  /keep-user-data    with /uninstall: keep user files in the folder
+  /repair            repair the installed application
+  /verify            check installed files/integration, report drift
   /allow-downgrade   allow installing an older version over a newer one
   /check-update      check the update feed and report (no changes)
   /update            download and apply the newest update
   /feed=URL_OR_PATH  update feed source (overrides [update] feed_url)
+  /channel=NAME      update channel for this check/update
+  /ignore-rollout    bypass update rollout bucketing (support/testing)
+  /norestart         never restart; report 3010 when a restart is needed
+  /forcerestart      restart after a successful silent/passive operation
+  /disable-hooks     skip configured hooks (required hooks then fail)
+  /force-adopt-service=NAME
+                     take over an existing same-name service
+  /service-account=NAME=ACCOUNT
+                     run a declared service as ACCOUNT
+  /service-password-env=NAME=ENVVAR
+                     read that service account password from ENVVAR
   /help              show this help
   /worker /pipe=NAME /token=HEX
                      internal: elevated worker for the graphical wizard,
@@ -72,7 +118,8 @@ Usage: setup.exe [options]
 
 Exit codes: 0 ok, 1 generic failure, 2 invalid arguments,
 3 elevation failed, 4 payload corrupt, 5 failed and rolled back,
-6 downgrade refused, 7 dependency unmet, 3010 restart required.
+6 downgrade refused, 7 dependency unmet, 8 drift detected,
+9 hook failed, 10 system integration failed, 3010 restart required.
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerArgs> {
@@ -94,6 +141,48 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
         };
         match key.as_str() {
             "silent" | "verysilent" | "quiet" | "s" => out.silent = true,
+            "passive" => out.passive = true,
+            "scope" => {
+                let v = need_value(&key, &value)?;
+                out.scope = Some(InstallScope::parse(&v).ok_or_else(|| {
+                    Error::InvalidArgs(format!("/scope must be user or machine, got '{v}'"))
+                })?);
+            }
+            "norestart" => out.norestart = true,
+            "forcerestart" => out.forcerestart = true,
+            "result-json" => out.result_json = Some(PathBuf::from(need_value(&key, &value)?)),
+            "log-append" => out.log_append = true,
+            "lang" => out.lang = Some(need_value(&key, &value)?),
+            "repair" => out.repair = true,
+            "verify" => out.verify = true,
+            "keep-user-data" => out.keep_user_data = true,
+            "answers" => out.answers = Some(PathBuf::from(need_value(&key, &value)?)),
+            "disable-hooks" => out.disable_hooks = true,
+            "force-adopt-service" => out.force_adopt_services.push(need_value(&key, &value)?),
+            "service-account" => {
+                let v = need_value(&key, &value)?;
+                let (name, account) = v.split_once('=').ok_or_else(|| {
+                    Error::InvalidArgs("/service-account expects NAME=ACCOUNT".into())
+                })?;
+                out.service_accounts
+                    .push((name.to_string(), account.to_string()));
+            }
+            "service-password-env" => {
+                let v = need_value(&key, &value)?;
+                let (name, env) = v.split_once('=').ok_or_else(|| {
+                    Error::InvalidArgs("/service-password-env expects NAME=ENVVAR".into())
+                })?;
+                out.service_password_envs
+                    .push((name.to_string(), env.to_string()));
+            }
+            "channel" => {
+                let v = need_value(&key, &value)?;
+                if !crate::config::is_slug(&v) {
+                    return Err(Error::InvalidArgs(format!("/channel '{v}' must be a slug")));
+                }
+                out.channel = Some(v);
+            }
+            "ignore-rollout" => out.ignore_rollout = true,
             "dir" | "install-dir" | "location" => {
                 out.dir = Some(PathBuf::from(need_value(&key, &value)?))
             }
@@ -134,7 +223,63 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<InstallerAr
             }
         }
     }
+    // Conflicts are argument errors, never silently resolved.
+    let modes = [
+        out.uninstall,
+        out.update,
+        out.check_update,
+        out.repair,
+        out.verify,
+    ]
+    .iter()
+    .filter(|m| **m)
+    .count();
+    if modes > 1 {
+        return Err(Error::InvalidArgs(
+            "/uninstall, /update, /check-update, /repair and /verify are mutually exclusive".into(),
+        ));
+    }
+    if out.norestart && out.forcerestart {
+        return Err(Error::InvalidArgs(
+            "/norestart and /forcerestart conflict".into(),
+        ));
+    }
+    if out.keep_user_data && !out.uninstall {
+        return Err(Error::InvalidArgs(
+            "/keep-user-data is only valid with /uninstall".into(),
+        ));
+    }
+    if (out.channel.is_some() || out.ignore_rollout) && out.uninstall {
+        return Err(Error::InvalidArgs(
+            "/channel and /ignore-rollout cannot combine with /uninstall".into(),
+        ));
+    }
+    if out.passive && out.silent {
+        out.passive = false; // the quieter mode wins
+    }
     Ok(out)
+}
+
+/// Load `/answers=PATH` JSON, validating page ids against the spec.
+pub fn load_answers_file(
+    path: &std::path::Path,
+    spec: &crate::config::InstallerSpec,
+) -> Result<std::collections::BTreeMap<String, crate::config::AnswerValue>> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::InvalidArgs(format!("cannot read answers file {}: {e}", path.display()))
+    })?;
+    let answers: std::collections::BTreeMap<String, crate::config::AnswerValue> =
+        serde_json::from_str(&text).map_err(|e| {
+            Error::InvalidArgs(format!("answers file {} is not valid: {e}", path.display()))
+        })?;
+    for id in answers.keys() {
+        if !spec.ui.pages.iter().any(|page| &page.id == id) {
+            return Err(Error::InvalidArgs(format!(
+                "answers file names unknown page '{id}'"
+            )));
+        }
+    }
+    Ok(answers)
 }
 
 #[cfg(test)]

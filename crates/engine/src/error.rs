@@ -13,6 +13,9 @@ pub enum ExitCode {
     RolledBack = 5,
     DowngradeRefused = 6,
     DependencyUnmet = 7,
+    DriftDetected = 8,
+    HookFailed = 9,
+    IntegrationFailed = 10,
     RestartRequired = 3010,
 }
 
@@ -23,8 +26,20 @@ pub enum Error {
     Elevation(String),
     Payload(String),
     Install(String),
-    Downgrade { installed: String, offered: String },
+    Downgrade {
+        installed: String,
+        offered: String,
+    },
     Dependency(String),
+    /// `/verify` found drift, or repair left items unrepaired.
+    Drift(String),
+    /// A configured hook failed or timed out without ignore_failure.
+    Hook {
+        code: String,
+        message: String,
+    },
+    /// PATH/service/firewall integration failed (rolled back).
+    Integration(String),
     Io(io::Error),
 }
 
@@ -37,6 +52,9 @@ impl Error {
             Error::Install(_) => ExitCode::RolledBack,
             Error::Downgrade { .. } => ExitCode::DowngradeRefused,
             Error::Dependency(_) => ExitCode::DependencyUnmet,
+            Error::Drift(_) => ExitCode::DriftDetected,
+            Error::Hook { .. } => ExitCode::HookFailed,
+            Error::Integration(_) => ExitCode::IntegrationFailed,
             Error::Io(_) => ExitCode::GenericFailure,
         }
     }
@@ -61,6 +79,9 @@ impl fmt::Display for Error {
                 "downgrade refused: installed {installed}, package is {offered} (use /allow-downgrade to force)"
             ),
             Error::Dependency(m) => write!(f, "dependency unmet: {m}"),
+            Error::Drift(m) => write!(f, "drift detected: {m}"),
+            Error::Hook { message, .. } => write!(f, "hook failed: {message}"),
+            Error::Integration(m) => write!(f, "system integration failed (rolled back): {m}"),
             Error::Io(e) => write!(f, "io error: {e}"),
         }
     }

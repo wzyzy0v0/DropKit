@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use engine::protocol::{Inbound, Outbound, PROTOCOL_VERSION};
 use engine::{
-    apply_update_with_progress, install_with_progress, main_process_running,
-    uninstall_with_progress, Error, ExitCode, InstallOptions, Package, Platform,
+    apply_update_options, install_with_progress, main_process_running, repair_install,
+    uninstall_with_options, Error, ExitCode, InstallOptions, InstallScope, InstalledState, Package,
+    Platform, UninstallOptions, UpdateOptions,
 };
 
 use crate::pipe::PipeConn;
@@ -63,6 +64,7 @@ fn run_worker_inner(
         Install(engine::protocol::InstallRequest),
         Uninstall { dir: String, keep_user_data: bool },
         Update { dir: String, feed: Option<String> },
+        Repair { dir: String },
     }
     let command = match Inbound::from_json_line(&line) {
         Ok(Inbound::Install { options }) => Command::Install(options),
@@ -74,6 +76,7 @@ fn run_worker_inner(
             keep_user_data,
         },
         Ok(Inbound::Update { dir, feed }) => Command::Update { dir, feed },
+        Ok(Inbound::Repair { dir }) => Command::Repair { dir },
         Ok(_) => {
             send(&Outbound::Error {
                 exit_code: ExitCode::InvalidArgs as i32,
@@ -90,7 +93,15 @@ fn run_worker_inner(
         }
     };
 
-    if !platform.is_admin() {
+    // Only machine-scope work needs an administrator token; user
+    // installs run the worker as the plain user.
+    let command_scope = match &command {
+        Command::Install(options) => InstallScope::parse(&options.scope),
+        Command::Uninstall { dir, .. } | Command::Update { dir, .. } | Command::Repair { dir } => {
+            InstalledState::load(std::path::Path::new(dir)).map(|s| s.scope)
+        }
+    };
+    if command_scope != Some(InstallScope::User) && !platform.is_admin() {
         let err = Error::Elevation("worker is not running as administrator".into());
         send(&Outbound::Error {
             exit_code: err.exit_code() as i32,
@@ -99,6 +110,7 @@ fn run_worker_inner(
         return err.exit_code() as i32;
     }
 
+    let reboot_required = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result = (|| -> engine::Result<PathBuf> {
         let mut log = |msg: &str| {
             send(&Outbound::Log {
@@ -122,10 +134,14 @@ fn run_worker_inner(
                     components: Some(options.components.clone()),
                     allow_downgrade: options.allow_downgrade,
                     self_exe: Some(exe),
-                    fail_after_steps: None,
                     desktop_shortcut: Some(options.desktop_shortcut),
                     start_menu_shortcut: Some(options.start_menu_shortcut),
                     answers: Some(options.answers.clone()),
+                    scope: InstallScope::parse(&options.scope),
+                    interactive: true,
+                    system_language: platform.system_language(),
+                    reboot_required: reboot_required.clone(),
+                    ..Default::default()
                 };
                 let state = install_with_progress(
                     &mut package,
@@ -141,7 +157,39 @@ fn run_worker_inner(
                 keep_user_data,
             } => {
                 let dir = PathBuf::from(dir);
-                uninstall_with_progress(&dir, platform, &mut log, &mut progress, *keep_user_data)?;
+                let spec = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| Package::open(&exe).ok())
+                    .map(|package| package.manifest.spec.clone());
+                let options = UninstallOptions {
+                    keep_user_data: *keep_user_data,
+                    spec,
+                    reboot_required: reboot_required.clone(),
+                    ..Default::default()
+                };
+                uninstall_with_options(&dir, platform, &options, &mut log, &mut progress)?;
+                Ok(dir)
+            }
+            Command::Repair { dir } => {
+                let dir = PathBuf::from(dir);
+                let exe = std::env::current_exe()
+                    .map_err(|e| Error::Payload(format!("cannot locate own executable: {e}")))?;
+                let mut package = Package::open(&exe)?;
+                let options = InstallOptions {
+                    self_exe: Some(exe),
+                    interactive: true,
+                    system_language: platform.system_language(),
+                    reboot_required: reboot_required.clone(),
+                    ..Default::default()
+                };
+                repair_install(
+                    &mut package,
+                    &dir,
+                    platform,
+                    &options,
+                    &mut log,
+                    &mut progress,
+                )?;
                 Ok(dir)
             }
             Command::Update { dir, feed } => {
@@ -158,11 +206,15 @@ fn run_worker_inner(
                         spec.app.name
                     )));
                 }
-                apply_update_with_progress(
+                apply_update_options(
                     spec,
                     &dir,
                     platform,
-                    feed.as_deref(),
+                    &UpdateOptions {
+                        feed_override: feed.clone(),
+                        native_arch: platform.native_arch(),
+                        ..Default::default()
+                    },
                     &mut log,
                     &mut progress,
                 )?;
@@ -173,11 +225,16 @@ fn run_worker_inner(
 
     match result {
         Ok(installed_dir) => {
+            let exit_code = if reboot_required.load(std::sync::atomic::Ordering::SeqCst) {
+                3010
+            } else {
+                0
+            };
             send(&Outbound::Done {
-                exit_code: 0,
+                exit_code,
                 installed_dir: installed_dir.to_string_lossy().into_owned(),
             });
-            0
+            exit_code
         }
         Err(e) => {
             let code = e.exit_code() as i32;

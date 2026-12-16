@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
         Loading,
         Welcome,
         License,
+        Scope,
         Components,
 
         /// <summary>自定义页（init.custom_pages 的 info 页），多页共用一个容器，
@@ -79,13 +80,29 @@ public sealed partial class MainWindow : Window
         "step_update_confirm", "step_update", "step_done",
     };
 
-    private string[] StepStringKeys => IsUpdate
-        ? UpdateStepKeys
-        : _init is { IsUninstall: true } ? UninstallStepKeys : InstallStepKeys;
+    private static readonly string[] RepairStepKeys =
+    {
+        "step_repair_confirm", "step_repair", "step_done",
+    };
+
+    private string[] StepStringKeys => IsRepair
+        ? RepairStepKeys
+        : IsUpdate
+            ? UpdateStepKeys
+            : _init is { IsUninstall: true } ? UninstallStepKeys : InstallStepKeys;
 
     private bool IsUninstall => _init is { IsUninstall: true };
 
     private bool IsUpdate => _init is { IsUpdate: true };
+
+    private bool IsRepair => _init is { IsRepair: true };
+
+    private bool HasScopePage => _init is { ScopePolicy: "both" } && !IsUninstall
+        && !IsUpdate && !IsRepair;
+
+    private string ChosenScope => HasScopePage
+        ? (ScopeMachineRadio.IsChecked == true ? "machine" : "user")
+        : _init?.DefaultScope ?? "";
 
     private readonly LaunchOptions _launch;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
@@ -383,7 +400,7 @@ public sealed partial class MainWindow : Window
     /// <summary>当前页对应的步骤序号。自定义页映射到组件步；连接中
     /// 还没进向导，给 -1（全未到）；成功结果页给 6（六步全完成打勾），
     /// 失败停在安装步。</summary>
-    private int CurrentStepIndex => IsUninstall || IsUpdate
+    private int CurrentStepIndex => IsUninstall || IsUpdate || IsRepair
         ? _page switch
         {
             WizardPage.Welcome => 0,
@@ -394,7 +411,7 @@ public sealed partial class MainWindow : Window
         : _page switch
         {
             WizardPage.Welcome => 0,
-            WizardPage.License => 1,
+            WizardPage.License or WizardPage.Scope => 1,
             WizardPage.Components or WizardPage.Custom => 2,
             WizardPage.Directory => 3,
             WizardPage.Progress => 4,
@@ -488,6 +505,7 @@ public sealed partial class MainWindow : Window
         InstallButton.Click += OnInstallClick;
         UninstallButton.Click += OnUninstallClick;
         UpdateButton.Click += OnUpdateClick;
+        RepairButton.Click += OnRepairClick;
         UpdateNotesButton.Click += OnUpdateNotesClick;
         FinishButton.Click += OnFinishClick;
         CancelButton.Click += OnCancelClick;
@@ -619,6 +637,7 @@ public sealed partial class MainWindow : Window
                     _targetPercent = 100;
                     var body = _strings.Get(
                         IsUninstall ? "uninstall_done_body"
+                            : IsRepair ? "repair_done_body"
                             : IsUpdate ? "update_done_body" : "done_body",
                         _init?.App, done.InstalledDir);
                     if (done.ExitCode == 3010)
@@ -633,6 +652,7 @@ public sealed partial class MainWindow : Window
                         _installing = false;
                         ShowResult(success: true,
                             _strings.Get(IsUninstall ? "uninstall_done_title"
+                                : IsRepair ? "repair_done_title"
                                 : IsUpdate ? "update_done_title" : "done_title"), body,
                             detail: done.InstalledDir, exitCode: null);
                     };
@@ -644,8 +664,10 @@ public sealed partial class MainWindow : Window
                         _installing = false;
                         ShowErrorResult(
                             _strings.Get(IsUninstall ? "uninstall_failed_title"
+                                : IsRepair ? "repair_failed_title"
                                 : IsUpdate ? "update_failed_title" : "error_title"),
                             _strings.Get(IsUninstall ? "uninstall_error_body"
+                                : IsRepair ? "repair_error_body"
                                 : IsUpdate ? "update_error_body" : "error_body"),
                             detail: "",
                             exitCode: done.ExitCode);
@@ -661,8 +683,10 @@ public sealed partial class MainWindow : Window
                     _installing = false;
                     ShowErrorResult(
                         _strings.Get(IsUninstall ? "uninstall_failed_title"
+                            : IsRepair ? "repair_failed_title"
                             : IsUpdate ? "update_failed_title" : "error_title"),
                         _strings.Get(IsUninstall ? "uninstall_error_body"
+                            : IsRepair ? "repair_error_body"
                             : IsUpdate ? "update_error_body" : "error_body"),
                         detail: error.Message,
                         exitCode: error.ExitCode);
@@ -759,7 +783,32 @@ public sealed partial class MainWindow : Window
             ? _strings.Get("license_empty")
             : data.LicenseText;
         DirTextBox.Text = data.DefaultDir;
+        RootGrid.FlowDirection = data.Rtl
+            ? Microsoft.UI.Xaml.FlowDirection.RightToLeft
+            : Microsoft.UI.Xaml.FlowDirection.LeftToRight;
+        ScopeUserRadio.IsChecked = data.DefaultScope != "machine";
+        ScopeMachineRadio.IsChecked = data.DefaultScope == "machine";
         ShowPage(WizardPage.Welcome);
+        if (data.Passive)
+        {
+            // Progress only: start immediately, no interaction.
+            if (IsUninstall)
+            {
+                OnUninstallClick(this, new RoutedEventArgs());
+            }
+            else if (IsUpdate)
+            {
+                OnUpdateClick(this, new RoutedEventArgs());
+            }
+            else if (IsRepair)
+            {
+                OnRepairClick(this, new RoutedEventArgs());
+            }
+            else
+            {
+                OnInstallClick(this, new RoutedEventArgs());
+            }
+        }
     }
 
     private void ApplyStrings()
@@ -771,6 +820,7 @@ public sealed partial class MainWindow : Window
         Title = _init is null
             ? "DropKit"
             : $"{appName} {_strings.Get(IsUninstall ? "uninstall_window_suffix"
+                : IsRepair ? "repair_window_suffix"
                 : IsUpdate ? "update_window_suffix" : "window_title_suffix")}";
         TitleBarText.Text = Title;
         FooterPoweredText.Text = _strings.Get("powered_by", app);
@@ -795,16 +845,24 @@ public sealed partial class MainWindow : Window
 
         ConnectingText.Text = _strings.Get("connecting");
         WelcomeTitle.Text = _strings.Get(
-            IsUninstall ? "uninstall_title" : IsUpdate ? "update_title" : "welcome_title", app);
+            IsUninstall ? "uninstall_title"
+                : IsRepair ? "repair_title"
+                : IsUpdate ? "update_title" : "welcome_title", app);
         WelcomeBody.Text = IsUpdate && _init?.Update is { UpToDate: true }
             ? _strings.Get("update_up_to_date", app)
             : _strings.Get(
-                IsUninstall ? "uninstall_body" : IsUpdate ? "update_body" : "welcome_body", app);
+                IsUninstall ? "uninstall_body"
+                    : IsRepair ? "repair_body"
+                    : IsUpdate ? "update_body" : "welcome_body", app);
+        if (IsUpdate && _init?.Update is { Mandatory: true })
+        {
+            WelcomeBody.Text += Environment.NewLine + _strings.Get("mandatory_update_body", app);
+        }
         if (IsUpdate && _init?.Update is { RunningApp: true, UpToDate: false })
         {
             WelcomeBody.Text += Environment.NewLine + _strings.Get("update_running", app);
         }
-        if (!IsUpdate && !IsUninstall &&
+        if (!IsUpdate && !IsUninstall && !IsRepair &&
             !string.IsNullOrWhiteSpace(_init?.ExistingVersion))
         {
             WelcomeBody.Text += Environment.NewLine +
@@ -844,9 +902,15 @@ public sealed partial class MainWindow : Window
                     : null);
         }
         SetInfoRow(InfoDirLabel, InfoDirValue,
-            _strings.Get(IsUninstall || IsUpdate ? "info_install_dir" : "info_dir", app),
+            _strings.Get(IsUninstall || IsUpdate || IsRepair ? "info_install_dir" : "info_dir", app),
             _init?.DefaultDir);
 
+
+        ScopeTitle.Text = _strings.Get("scope_title", app);
+        ScopeUserRadio.Content = _strings.Get("scope_user", app);
+        ScopeUserBody.Text = _strings.Get("scope_user_body", app);
+        ScopeMachineRadio.Content = _strings.Get("scope_machine", app);
+        ScopeMachineBody.Text = _strings.Get("scope_machine_body", app);
 
         LicenseTitle.Text = _strings.Get("license_title", app);
         AgreeCheckBox.Content = _strings.Get("agree", app);
@@ -861,16 +925,19 @@ public sealed partial class MainWindow : Window
 
         InstallingTitle.Text = _strings.Get(
             IsUninstall ? "uninstalling_title"
+                : IsRepair ? "repairing_title"
                 : IsUpdate ? "updating_title" : "installing_title", app);
         InstallingHint.Text = _strings.Get(
             IsUninstall ? "uninstalling_hint"
+                : IsRepair ? "repairing_hint"
                 : IsUpdate ? "updating_hint" : "installing_hint", app);
         LogLabel.Text = _strings.Get(
             IsUninstall ? "log_label_uninstall"
+                : IsRepair ? "log_label_repair"
                 : IsUpdate ? "log_label_update" : "log_label", app);
 
         ResultDirLabel.Text = _strings.Get(
-            IsUninstall || IsUpdate ? "info_install_dir" : "result_dir_label", app);
+            IsUninstall || IsUpdate || IsRepair ? "info_install_dir" : "result_dir_label", app);
         LaunchCheckBox.Content = _strings.Get("launch_after", app);
 
         UpdateSelectedSize();
@@ -881,6 +948,7 @@ public sealed partial class MainWindow : Window
         UninstallButton.Content = _strings.Get("uninstall", app);
         UpdateButton.Content = _strings.Get(
             _init?.Update is { UpToDate: true } ? "finish" : "update", app);
+        RepairButton.Content = _strings.Get("repair", app);
         FinishButton.Content = _strings.Get("finish", app);
         CancelButton.Content = _strings.Get("cancel", app);
         BrowseButton.Content = _strings.Get("browse", app);
@@ -1289,6 +1357,7 @@ public sealed partial class MainWindow : Window
         LoadingPage.Visibility = VisibleIf(page == WizardPage.Loading);
         WelcomePage.Visibility = VisibleIf(page == WizardPage.Welcome);
         LicensePage.Visibility = VisibleIf(page == WizardPage.License);
+        ScopePage.Visibility = VisibleIf(page == WizardPage.Scope);
         ComponentsPage.Visibility = VisibleIf(page == WizardPage.Components);
         CustomPage.Visibility = VisibleIf(page == WizardPage.Custom);
         DirectoryPage.Visibility = VisibleIf(page == WizardPage.Directory);
@@ -1301,9 +1370,10 @@ public sealed partial class MainWindow : Window
         var primary = page switch
         {
             WizardPage.Welcome when IsUninstall => UninstallButton,
+            WizardPage.Welcome when IsRepair => RepairButton,
             WizardPage.Welcome when IsUpdate => UpdateButton,
-            WizardPage.Welcome or WizardPage.License or WizardPage.Components
-                or WizardPage.Custom => NextButton,
+            WizardPage.Welcome or WizardPage.License or WizardPage.Scope
+                or WizardPage.Components or WizardPage.Custom => NextButton,
             WizardPage.Directory => InstallButton,
             WizardPage.Result => FinishButton,
             _ => null,
@@ -1317,20 +1387,23 @@ public sealed partial class MainWindow : Window
     private void UpdateFooterState()
     {
         BackButton.Visibility = VisibleIf(
-            _page is WizardPage.License or WizardPage.Components
+            _page is WizardPage.License or WizardPage.Scope or WizardPage.Components
                 or WizardPage.Custom or WizardPage.Directory);
-        NextButton.Visibility = VisibleIf(!IsUninstall && !IsUpdate &&
-            _page is WizardPage.Welcome or WizardPage.License
+        NextButton.Visibility = VisibleIf(!IsUninstall && !IsUpdate && !IsRepair &&
+            _page is WizardPage.Welcome or WizardPage.License or WizardPage.Scope
                 or WizardPage.Components or WizardPage.Custom);
         InstallButton.Visibility = VisibleIf(_page == WizardPage.Directory);
         UninstallButton.Visibility = VisibleIf(
             IsUninstall && _page == WizardPage.Welcome);
         UpdateButton.Visibility = VisibleIf(
             IsUpdate && _page == WizardPage.Welcome);
+        RepairButton.Visibility = VisibleIf(
+            IsRepair && _page == WizardPage.Welcome);
         FinishButton.Visibility = VisibleIf(_page == WizardPage.Result);
         // 安装进行中与结果页不给取消：前者事务不打断，后者用完成/关闭收尾。
         CancelButton.Visibility = VisibleIf(
-            _page is not WizardPage.Progress and not WizardPage.Result);
+            _init is not { Passive: true }
+            && _page is not WizardPage.Progress and not WizardPage.Result);
 
         NextButton.IsEnabled = (_page != WizardPage.License
             || AgreeCheckBox.IsChecked == true) && CustomPageSatisfied();
@@ -1372,8 +1445,22 @@ public sealed partial class MainWindow : Window
             case WizardPage.License:
                 if (AgreeCheckBox.IsChecked == true)
                 {
-                    ShowPage(WizardPage.Components);
+                    ShowPage(HasScopePage ? WizardPage.Scope : WizardPage.Components);
                 }
+                break;
+            case WizardPage.Scope:
+                // Directory follows the scope unless hand-edited.
+                if (_init is not null)
+                {
+                    var from = ChosenScope == "user" ? _init.MachineDir : _init.UserDir;
+                    var to = ChosenScope == "user" ? _init.UserDir : _init.MachineDir;
+                    if (to.Length > 0
+                        && (DirTextBox.Text == from || DirTextBox.Text == _init.DefaultDir))
+                    {
+                        DirTextBox.Text = to;
+                    }
+                }
+                ShowPage(WizardPage.Components);
                 break;
             case WizardPage.Components:
                 // 自定义页插在组件页之后：有就先逐页走完，没有直达目录页
@@ -1408,8 +1495,11 @@ public sealed partial class MainWindow : Window
             case WizardPage.License:
                 ShowPage(WizardPage.Welcome);
                 break;
-            case WizardPage.Components:
+            case WizardPage.Scope:
                 ShowPage(WizardPage.License);
+                break;
+            case WizardPage.Components:
+                ShowPage(HasScopePage ? WizardPage.Scope : WizardPage.License);
                 break;
             case WizardPage.Custom:
                 CaptureCustomAnswer();
@@ -1481,6 +1571,7 @@ public sealed partial class MainWindow : Window
             DesktopShortcut = DesktopShortcutCheckBox.IsChecked == true,
             StartMenuShortcut = StartMenuShortcutCheckBox.IsChecked == true,
             Answers = new Dictionary<string, object>(_answers),
+            Scope = ChosenScope,
         };
 
         _installing = true;
@@ -1573,6 +1664,33 @@ public sealed partial class MainWindow : Window
         try
         {
             await _client!.SendUpdateAsync();
+        }
+        catch (Exception ex)
+        {
+            _installing = false;
+            _finished = true;
+            ShowErrorResult(
+                _strings.Get("connection_lost_title"),
+                _strings.Get("connection_lost_body"),
+                detail: ex.Message,
+                exitCode: null);
+        }
+    }
+
+    private async void OnRepairClick(object sender, RoutedEventArgs e)
+    {
+        if (_init is null || !IsRepair)
+        {
+            return;
+        }
+        _installing = true;
+        LogTextBox.Text = "";
+        ResetProgressDisplay();
+        ShowPage(WizardPage.Progress);
+        StartProgressDisplay();
+        try
+        {
+            await _client!.SendRepairAsync();
         }
         catch (Exception ex)
         {
@@ -1928,11 +2046,18 @@ public sealed partial class MainWindow : Window
         // 默认不勾；错误页不显示。
         LaunchCheckBox.IsChecked = false;
         LaunchCheckBox.Visibility = VisibleIf(
-            success && !IsUninstall && !IsUpdate
+            success && !IsUninstall && !IsUpdate && !IsRepair
             && !string.IsNullOrWhiteSpace(_init?.App.MainExe));
         FinishButton.Content = success
             ? _strings.Get("finish", _init?.App)
             : _strings.Get("close", _init?.App);
+        if (_init is { Passive: true })
+        {
+            // Passive mode has no finish page.
+            _suppressCancelOnClose = true;
+            Close();
+            return;
+        }
         ShowPage(WizardPage.Result);
     }
 }

@@ -14,10 +14,14 @@ sha2 = "0.10"
 zstd = "0.13"
 # PNG decode/encode for icon badge synthesis and display-icon extraction (MIT/Apache-2.0)
 png = "0.17"
+# Ed25519 feed signatures (BSD-3-Clause). No fast/batch/rand features:
+# verify_strict only on the client path, signing shared with pack.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Com",

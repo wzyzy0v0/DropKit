@@ -1,49 +1,17 @@
 //! Wizard strings: built-in zh-CN/en-US defaults merged with the
-//! package's `[strings.<lang>]` overrides. Keys are fixed by
-//! docs/前端协议.md. The WinUI front end receives the raw `strings`
-//! map in `init` and does its own merging; the native fallback wizard
-//! uses this module. Platform-independent so it is tested on Linux.
+//! package's locale tables. Keys are fixed by docs/前端协议.md and
+//! shared with the engine (`engine::i18n::STRING_KEYS`); the WinUI
+//! front end receives the raw `strings` map in `init` and merges
+//! the same way. Platform-independent so it is tested on Linux.
 
 use std::collections::BTreeMap;
 
 /// All wizard string keys, in protocol order.
-pub const KEYS: [&str; 31] = [
-    "welcome_title",
-    "welcome_body",
-    "license_title",
-    "components_title",
-    "dir_title",
-    "installing_title",
-    "done_title",
-    "done_body",
-    "back",
-    "next",
-    "install",
-    "finish",
-    "cancel",
-    "browse",
-    "uninstall_title",
-    "uninstall_body",
-    "uninstall",
-    "keep_user_data",
-    "uninstalling_title",
-    "uninstall_done_title",
-    "uninstall_done_body",
-    "uninstall_failed_title",
-    "update_title",
-    "update_body",
-    "update",
-    "updating_title",
-    "update_done_title",
-    "update_done_body",
-    "update_failed_title",
-    "update_notes",
-    "existing_version",
-];
+pub const KEYS: &[&str] = engine::i18n::STRING_KEYS;
 
 fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
     // `{app}` / `{version}` placeholders are substituted by the wizard.
-    let pairs: [(&str, &str); 31] = if lang.starts_with("zh") {
+    let pairs: [(&str, &str); 65] = if lang.starts_with("zh") {
         [
             ("welcome_title", "欢迎安装 {app}"),
             (
@@ -51,9 +19,14 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
                 "将把 {app} {version} 安装到这台电脑。安装前请关闭正在运行的 {app}。",
             ),
             ("license_title", "许可协议"),
+            ("license_accept", "我接受许可协议"),
             ("components_title", "选择组件"),
+            ("components_body", "选择要安装的组件。"),
             ("dir_title", "选择安装目录"),
+            ("dir_body", "{app} 将安装到以下文件夹。"),
+            ("dir_browse_title", "选择文件夹"),
             ("installing_title", "正在安装"),
+            ("installing_body", "请稍候，正在安装 {app}。"),
             ("done_title", "安装完成"),
             ("done_body", "{app} {version} 已安装到 {dir}。"),
             ("back", "上一步"),
@@ -62,6 +35,14 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
             ("finish", "完成"),
             ("cancel", "取消"),
             ("browse", "浏览…"),
+            ("cancel_confirm_title", "取消安装？"),
+            (
+                "cancel_confirm_body",
+                "确定要取消吗？已写入的内容将被回滚。",
+            ),
+            ("error_title", "安装未完成"),
+            ("error_body", "安装失败，改动已回滚。"),
+            ("launch_after_install", "安装后启动 {app}"),
             ("uninstall_title", "卸载 {app}"),
             (
                 "uninstall_body",
@@ -88,18 +69,50 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
                 "existing_version",
                 "已安装 {existing_version}，将升级到 {version}。",
             ),
+            ("update_available_title", "有可用更新"),
+            ("update_available_body", "{new_version} 可用。"),
+            ("update_now", "现在更新"),
+            (
+                "mandatory_update_body",
+                "此更新为必须更新，安装后才能继续使用。",
+            ),
+            ("scope_title", "安装范围"),
+            ("scope_user", "仅为我安装"),
+            ("scope_user_body", "安装到当前用户账户，无需管理员权限。"),
+            ("scope_machine", "为所有用户安装"),
+            ("scope_machine_body", "安装到系统目录，需要管理员权限。"),
+            ("repair_title", "修复 {app}"),
+            (
+                "repair_body",
+                "将检查已安装文件与系统集成，并恢复缺失或损坏的内容。",
+            ),
+            ("repair", "修复"),
+            ("repairing_title", "正在修复"),
+            ("repair_done_title", "修复完成"),
+            ("reboot_required_body", "需要重新启动电脑才能完成。"),
+            ("reboot_now", "立即重新启动"),
+            ("reboot_later", "稍后重新启动"),
+            ("passive_installing", "正在安装 {app}…"),
+            ("service_stage", "正在配置服务"),
+            ("firewall_stage", "正在配置防火墙"),
+            ("environment_stage", "正在更新环境变量"),
+            ("hook_stage", "正在运行安装步骤"),
+            ("unit_mb", "MB"),
+            ("unit_gb", "GB"),
         ]
     } else {
         [
             ("welcome_title", "Welcome to {app} Setup"),
-            (
-                "welcome_body",
-                "This will install {app} {version} on this computer. Close {app} before continuing.",
-            ),
+            ("welcome_body", "This will install {app} {version} on this computer. Close {app} before continuing."),
             ("license_title", "License Agreement"),
+            ("license_accept", "I accept the license agreement"),
             ("components_title", "Choose Components"),
+            ("components_body", "Select the components to install."),
             ("dir_title", "Choose Install Folder"),
+            ("dir_body", "{app} will be installed in the folder below."),
+            ("dir_browse_title", "Select Folder"),
             ("installing_title", "Installing"),
+            ("installing_body", "Please wait while {app} is installed."),
             ("done_title", "Installation Complete"),
             ("done_body", "{app} {version} was installed to {dir}."),
             ("back", "Back"),
@@ -108,44 +121,61 @@ fn builtin(lang: &str) -> BTreeMap<&'static str, String> {
             ("finish", "Finish"),
             ("cancel", "Cancel"),
             ("browse", "Browse..."),
+            ("cancel_confirm_title", "Cancel setup?"),
+            ("cancel_confirm_body", "Cancel now? Changes made so far will be rolled back."),
+            ("error_title", "Setup did not finish"),
+            ("error_body", "Setup failed and changes were rolled back."),
+            ("launch_after_install", "Launch {app} after installation"),
             ("uninstall_title", "Uninstall {app}"),
-            (
-                "uninstall_body",
-                "This will remove {app} {version} program files, shortcuts and registry entries.",
-            ),
+            ("uninstall_body", "This will remove {app} {version} program files, shortcuts and registry entries."),
             ("uninstall", "Uninstall"),
             ("keep_user_data", "Keep user files in the install folder"),
             ("uninstalling_title", "Uninstalling"),
             ("uninstall_done_title", "Uninstall Complete"),
-            (
-                "uninstall_done_body",
-                "{app} {version} has been uninstalled.",
-            ),
+            ("uninstall_done_body", "{app} {version} has been uninstalled."),
             ("uninstall_failed_title", "Uninstall did not finish"),
             ("update_title", "Update {app}"),
-            (
-                "update_body",
-                "{version} is installed; {new_version} is available. Only changed files are downloaded.",
-            ),
+            ("update_body", "{version} is installed; {new_version} is available. Only changed files are downloaded."),
             ("update", "Update now"),
             ("updating_title", "Updating"),
             ("update_done_title", "Update Complete"),
             ("update_done_body", "{app} has been updated to {new_version}."),
             ("update_failed_title", "Update did not finish"),
             ("update_notes", "View release notes"),
-            (
-                "existing_version",
-                "{existing_version} is installed; it will be upgraded to {version}.",
-            ),
+            ("existing_version", "{existing_version} is installed; it will be upgraded to {version}."),
+            ("update_available_title", "Update available"),
+            ("update_available_body", "{new_version} is available."),
+            ("update_now", "Update now"),
+            ("mandatory_update_body", "This update is mandatory."),
+            ("scope_title", "Install Scope"),
+            ("scope_user", "Install for me only"),
+            ("scope_user_body", "Installs into your user account; no administrator rights needed."),
+            ("scope_machine", "Install for all users"),
+            ("scope_machine_body", "Installs into the system folder; administrator rights required."),
+            ("repair_title", "Repair {app}"),
+            ("repair_body", "Checks installed files and system integration, and restores anything missing or damaged."),
+            ("repair", "Repair"),
+            ("repairing_title", "Repairing"),
+            ("repair_done_title", "Repair Complete"),
+            ("reboot_required_body", "A restart is required to finish."),
+            ("reboot_now", "Restart now"),
+            ("reboot_later", "Restart later"),
+            ("passive_installing", "Installing {app}..."),
+            ("service_stage", "Configuring services"),
+            ("firewall_stage", "Configuring firewall"),
+            ("environment_stage", "Updating environment"),
+            ("hook_stage", "Running setup steps"),
+            ("unit_mb", "MB"),
+            ("unit_gb", "GB"),
         ]
     };
     pairs.into_iter().map(|(k, v)| (k, v.to_string())).collect()
 }
 
-/// Pick the language table for `lang` (e.g. `"zh-CN"`): exact match in
-/// the package strings first, then any same-primary-language table,
-/// then built-ins for that primary language. Package values override
-/// built-ins key by key; missing keys keep the built-in text.
+/// Pick the language table for `lang`: exact package table first,
+/// then same-primary-language, then built-ins. Package values
+/// override built-ins key by key; missing keys fall back per key
+/// (built-in en-US for non-built-in languages).
 pub fn resolve(
     strings: &BTreeMap<String, BTreeMap<String, String>>,
     lang: &str,
@@ -171,8 +201,7 @@ pub fn resolve(
     out
 }
 
-/// Substitute `{new_version}` / `{existing_version}` placeholders
-/// (update and existing-install strings).
+/// Substitute `{new_version}` / `{existing_version}` placeholders.
 pub fn fill_versions(template: &str, new_version: &str, existing_version: &str) -> String {
     template
         .replace("{new_version}", new_version)
@@ -196,13 +225,16 @@ mod tests {
         for lang in ["zh-CN", "en-US", "fr-FR"] {
             let resolved = resolve(&BTreeMap::new(), lang);
             for key in KEYS {
-                assert!(resolved.contains_key(key), "{lang} missing {key}");
+                assert!(resolved.contains_key(*key), "{lang} missing {key}");
             }
         }
         assert_eq!(resolve(&BTreeMap::new(), "zh-CN")["next"], "下一步");
         assert_eq!(resolve(&BTreeMap::new(), "en-US")["next"], "Next");
-        // Unknown language falls back to English built-ins.
         assert_eq!(resolve(&BTreeMap::new(), "fr-FR")["next"], "Next");
+        assert_eq!(
+            resolve(&BTreeMap::new(), "zh-CN")["scope_user"],
+            "仅为我安装"
+        );
     }
 
     #[test]
@@ -219,7 +251,6 @@ mod tests {
         assert_eq!(resolved["welcome_title"], "装 {app} 吧");
         assert_eq!(resolved["next"], "下一步");
         assert!(!resolved.contains_key("bogus_key"));
-        // Same primary language matches a different region tag.
         assert_eq!(resolve(&strings, "zh-TW")["welcome_title"], "装 {app} 吧");
         assert_eq!(
             fill(&resolved["welcome_title"], "Hello", "1.0", "C:\\X"),

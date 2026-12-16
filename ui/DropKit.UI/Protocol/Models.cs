@@ -26,6 +26,10 @@ public static class FrontendCapabilities
     public const string Shortcuts = "shortcuts";
     public const string CustomPages = "custom-pages";
     public const string Update = "update";
+    public const string Scope = "scope";
+    public const string Repair = "repair";
+    public const string I18n = "i18n";
+    public const string Passive = "passive";
 
     public static IReadOnlyList<string> All { get; } = new[]
     {
@@ -34,6 +38,10 @@ public static class FrontendCapabilities
         Shortcuts,
         CustomPages,
         Update,
+        Scope,
+        Repair,
+        I18n,
+        Passive,
     };
 }
 
@@ -67,6 +75,8 @@ public sealed class UpdateInfo
     public string NewVersion { get; init; } = "";
     public string NotesUrl { get; init; } = "";
     public bool RunningApp { get; init; }
+    public bool Mandatory { get; init; }
+    public string Channel { get; init; } = "";
     public bool UpToDate => NewVersion.Length == 0 ||
         string.Equals(NewVersion, InstalledVersion, StringComparison.Ordinal);
 }
@@ -148,6 +158,21 @@ public sealed class InitData
 
     public bool IsUpdate =>
         string.Equals(Mode, "update", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsRepair =>
+        string.Equals(Mode, "repair", StringComparison.OrdinalIgnoreCase);
+
+    /// init.scope_policy: machine/user/both (empty from old coordinators).
+    public string ScopePolicy { get; init; } = "";
+    public string DefaultScope { get; init; } = "";
+    public IReadOnlyList<string> ExistingScopes { get; init; } = Array.Empty<string>();
+    public string MachineDir { get; init; } = "";
+    public string UserDir { get; init; } = "";
+    /// Resolved wizard language (BCP 47) and direction.
+    public string Language { get; init; } = "";
+    public bool Rtl { get; init; }
+    /// Passive: progress only, auto-start, no finish page.
+    public bool Passive { get; init; }
 
     /// <summary>init.existing_version：本机已装版本（安装模式），
     /// 空表示未装；DefaultDir 已指向旧安装目录。</summary>
@@ -271,6 +296,14 @@ public sealed class InitData
             Mode = GetString(root, "mode") is { Length: > 0 } mode ? mode : "install",
             ExistingVersion = GetString(root, "existing_version"),
             Update = ParseUpdate(root),
+            ScopePolicy = GetString(root, "scope_policy"),
+            DefaultScope = GetString(root, "default_scope"),
+            ExistingScopes = ParseStringArray(root, "existing_scopes"),
+            MachineDir = GetString(root, "machine_dir"),
+            UserDir = GetString(root, "user_dir"),
+            Language = GetString(root, "language"),
+            Rtl = GetBool(root, "rtl"),
+            Passive = GetBool(root, "passive"),
             Strings = strings,
             Capabilities = capabilities,
             CapabilitiesDeclared = capabilitiesDeclared,
@@ -291,6 +324,8 @@ public sealed class InitData
             NewVersion = GetString(el, "new_version"),
             NotesUrl = GetString(el, "notes_url"),
             RunningApp = GetBool(el, "running_app"),
+            Mandatory = GetBool(el, "mandatory"),
+            Channel = GetString(el, "channel"),
         };
     }
 
@@ -386,6 +421,23 @@ public sealed class InitData
         return pages;
     }
 
+    private static IReadOnlyList<string> ParseStringArray(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out var el) || el.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<string>();
+        }
+        var values = new List<string>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } value)
+            {
+                values.Add(value);
+            }
+        }
+        return values;
+    }
+
     internal static string GetString(JsonElement obj, string name)
     {
         return obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
@@ -446,4 +498,7 @@ public sealed class InstallOptions
     /// 或 string[]（checkbox 选中选项 id）。</summary>
     public IReadOnlyDictionary<string, object> Answers { get; init; } =
         new Dictionary<string, object>();
+
+    /// Chosen install scope ("user"/"machine"); empty = coordinator default.
+    public string Scope { get; init; } = "";
 }

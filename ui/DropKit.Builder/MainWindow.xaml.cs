@@ -605,6 +605,30 @@ public sealed partial class MainWindow : Window
         {
             sb.AppendLine($"main_exe = {Q(MainExeBox.Text.Trim())}");
         }
+        var scope = ScopeBox.SelectedIndex switch
+        {
+            1 => "user",
+            2 => "both",
+            _ => "machine",
+        };
+        if (scope != "machine")
+        {
+            sb.AppendLine($"scope = {Q(scope)}");
+            if (scope == "both")
+            {
+                sb.AppendLine("default_scope = \"user\"");
+            }
+        }
+        var arch = ArchBox.SelectedIndex switch
+        {
+            1 => "arm64",
+            2 => "any",
+            _ => "x64",
+        };
+        if (arch != "x64")
+        {
+            sb.AppendLine($"arch = {Q(arch)}");
+        }
         if (!string.IsNullOrWhiteSpace(IconBox.Text))
         {
             sb.AppendLine($"icon = {Q(Rel(IconBox.Text.Trim()))}");
@@ -708,6 +732,11 @@ public sealed partial class MainWindow : Window
             sb.AppendLine("[update]");
             sb.AppendLine($"feed_url = {Q(FeedUrlBox.Text.Trim())}");
             sb.AppendLine($"channel = {Q(ChannelBox.SelectedIndex == 1 ? "beta" : "stable")}");
+            if (!string.IsNullOrWhiteSpace(PublicKeyBox.Text))
+            {
+                sb.AppendLine($"public_key = {Q(PublicKeyBox.Text.Trim())}");
+                sb.AppendLine("require_signature = true");
+            }
         }
         sb.AppendLine();
         sb.AppendLine("[ui]");
@@ -758,6 +787,19 @@ public sealed partial class MainWindow : Window
             FeedPresetBox.SelectedIndex = FeedUrlBox.Text.Length == 0 ? 0
                 : FeedUrlBox.Text.Contains("github.com") ? 1 : 2;
             ChannelBox.SelectedIndex = Get("channel") == "beta" ? 1 : 0;
+            PublicKeyBox.Text = Get("public_key");
+            ScopeBox.SelectedIndex = Get("scope") switch
+            {
+                "user" => 1,
+                "both" => 2,
+                _ => 0,
+            };
+            ArchBox.SelectedIndex = Get("arch") switch
+            {
+                "arm64" => 1,
+                "any" => 2,
+                _ => 0,
+            };
             AssocExtBox.Text = Get("extension");
             AssocProgIdBox.Text = Get("prog_id");
             ProtocolBox.Text = Get("scheme");

@@ -41,10 +41,13 @@ public sealed class Strings
 
     public static Strings Create(InitData? init)
     {
-        var isChinese = string.Equals(
-            CultureInfo.CurrentUICulture.TwoLetterISOLanguageName,
-            "zh",
-            StringComparison.OrdinalIgnoreCase);
+        var language = init?.Language ?? "";
+        var isChinese = language.Length > 0
+            ? language.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            : string.Equals(
+                CultureInfo.CurrentUICulture.TwoLetterISOLanguageName,
+                "zh",
+                StringComparison.OrdinalIgnoreCase);
 
         var values = new Dictionary<string, string>(
             isChinese ? ChineseDefaults : EnglishDefaults,
@@ -52,7 +55,7 @@ public sealed class Strings
 
         if (init?.Strings is { } stringsEl)
         {
-            foreach (var (key, value) in ExtractOverrides(stringsEl, isChinese))
+            foreach (var (key, value) in ExtractOverrides(stringsEl, isChinese, language))
             {
                 if (!string.IsNullOrWhiteSpace(value))
                 {
@@ -94,7 +97,7 @@ public sealed class Strings
     }
 
     private static IEnumerable<KeyValuePair<string, string>> ExtractOverrides(
-        JsonElement stringsEl, bool isChinese)
+        JsonElement stringsEl, bool isChinese, string language = "")
     {
         // 先判断形状：只要有一个值是对象，就按分段处理，挑匹配语言那段；
         // 挑不到就退到另一段（打包方只配一种语言时也别把文案全丢了）。
@@ -105,10 +108,15 @@ public sealed class Strings
             if (prop.Value.ValueKind == JsonValueKind.Object)
             {
                 hasSection = true;
-                if (IsMatchingLanguage(prop.Name, isChinese))
+                if (language.Length > 0
+                    && string.Equals(prop.Name, language, StringComparison.OrdinalIgnoreCase))
                 {
                     section = prop.Value;
                     break;
+                }
+                if (IsMatchingLanguage(prop.Name, isChinese))
+                {
+                    section ??= prop.Value;
                 }
 
                 section ??= prop.Value;
@@ -168,6 +176,38 @@ public sealed class Strings
         ["update_failed_title"] = "更新未完成",
         ["update_notes"] = "查看更新说明",
         ["existing_version"] = "已安装 {existing_version}，将升级到 {version}。",
+        ["license_accept"] = "我接受许可协议",
+        ["components_body"] = "选择要安装的组件。",
+        ["dir_body"] = "{app} 将安装到以下文件夹。",
+        ["dir_browse_title"] = "选择文件夹",
+        ["installing_body"] = "请稍候，正在安装 {app}。",
+        ["cancel_confirm_title"] = "取消安装？",
+        ["cancel_confirm_body"] = "确定要取消吗？已写入的内容将被回滚。",
+        ["launch_after_install"] = "安装后启动 {app}",
+        ["update_available_title"] = "有可用更新",
+        ["update_available_body"] = "{new_version} 可用。",
+        ["update_now"] = "现在更新",
+        ["mandatory_update_body"] = "此更新为必须更新，安装后才能继续使用。",
+        ["scope_title"] = "安装范围",
+        ["scope_user"] = "仅为我安装",
+        ["scope_user_body"] = "安装到当前用户账户，无需管理员权限。",
+        ["scope_machine"] = "为所有用户安装",
+        ["scope_machine_body"] = "安装到系统目录，需要管理员权限。",
+        ["repair_title"] = "修复 {app}",
+        ["repair_body"] = "将检查已安装文件与系统集成，并恢复缺失或损坏的内容。",
+        ["repair"] = "修复",
+        ["repairing_title"] = "正在修复",
+        ["repair_done_title"] = "修复完成",
+        ["reboot_required_body"] = "需要重新启动电脑才能完成。",
+        ["reboot_now"] = "立即重新启动",
+        ["reboot_later"] = "稍后重新启动",
+        ["passive_installing"] = "正在安装 {app}…",
+        ["service_stage"] = "正在配置服务",
+        ["firewall_stage"] = "正在配置防火墙",
+        ["environment_stage"] = "正在更新环境变量",
+        ["hook_stage"] = "正在运行安装步骤",
+        ["unit_mb"] = "MB",
+        ["unit_gb"] = "GB",
         // 前端内部键
         ["window_title_suffix"] = "安装程序",
         ["uninstall_window_suffix"] = "卸载程序",
@@ -179,6 +219,14 @@ public sealed class Strings
         ["step_update_confirm"] = "确认",
         ["step_update"] = "更新",
         ["update_window_suffix"] = "更新程序",
+        ["repair_window_suffix"] = "修复程序",
+        ["step_repair_confirm"] = "确认",
+        ["step_repair"] = "修复",
+        ["repairing_hint"] = "请不要关闭窗口。",
+        ["log_label_repair"] = "修复日志",
+        ["repair_failed_title"] = "修复未完成",
+        ["repair_error_body"] = "修复失败，已回滚。",
+        ["repair_done_body"] = "{app} 已修复。",
         ["updating_hint"] = "请不要关闭窗口。",
         ["update_error_body"] = "更新失败，已回滚。",
         ["log_label_update"] = "更新日志",

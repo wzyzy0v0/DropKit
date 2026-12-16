@@ -40,12 +40,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode as ProcExit;
 
-#[cfg(windows)]
 use engine::InstalledState;
 use engine::{
-    apply_update, check_update, default_platform, install, parse_args, resolve_install_dir,
-    run_cleanup, uninstall, Error, ExitCode, InstallOptions, InstallerArgs, Package, Platform,
-    UiMode, HELP,
+    check_update_options, default_platform, install, parse_args, repair_install,
+    resolve_install_dir, resolve_scope, run_cleanup, uninstall_with_options, verify_install, Error,
+    ExitCode, InstallOptions, InstallScope, InstallerArgs, Package, Platform, UiMode,
+    UninstallOptions, UpdateOptions, HELP,
 };
 #[cfg(windows)]
 use engine::{check_update_with_timeout, detect_existing_install, main_process_running};
@@ -112,7 +112,13 @@ fn main() -> ProcExit {
     // Running as uninstall.exe (the copy placed in the install dir)
     // implies uninstall mode, matching user expectations. The worker
     // copy is never named uninstall.exe, but guard anyway.
-    if !args.uninstall && !args.worker && !args.update && !args.check_update {
+    if !args.uninstall
+        && !args.worker
+        && !args.update
+        && !args.check_update
+        && !args.repair
+        && !args.verify
+    {
         if let Ok(exe) = std::env::current_exe() {
             if exe.file_stem().map(|s| s == "uninstall").unwrap_or(false) {
                 args.uninstall = true;
@@ -141,6 +147,9 @@ fn main() -> ProcExit {
         return run_worker_mode(&args, platform.as_ref());
     }
 
+    if args.verify {
+        return run_verify(&args, platform.as_ref());
+    }
     if args.check_update {
         // Read-only query: no elevation, no GUI, always prints.
         return run_check_update(&args, platform.as_ref());
@@ -152,7 +161,7 @@ fn main() -> ProcExit {
     }
 
     if !args.silent {
-        // Graphical path candidate (install, or uninstall wizard when
+        // Graphical path candidate (passive included: progress only) (install, or uninstall wizard when
         // /uninstall came from Settings / uninstall.exe double-click).
         // The manifest decides: `[ui] mode = "none"` means console.
         // Reading the package first also means an unpackaged stub
@@ -165,7 +174,22 @@ fn main() -> ProcExit {
                 if package.manifest.spec.ui.mode != UiMode::None {
                     #[cfg(windows)]
                     {
-                        let mode = if args.uninstall {
+                        let mode = if args.repair {
+                            let spec = &package.manifest.spec;
+                            let dir = update_install_dir(
+                                &args,
+                                spec,
+                                platform.as_ref(),
+                                std::env::current_exe().ok().as_deref(),
+                            );
+                            match InstalledState::load(&dir) {
+                                Some(state) => coordinator::GuiMode::Repair { dir, state },
+                                None => {
+                                    drop(package);
+                                    return run_console(&args, platform.as_ref());
+                                }
+                            }
+                        } else if args.uninstall {
                             let dir = uninstall_dir(&args);
                             match dir
                                 .as_ref()
@@ -223,7 +247,8 @@ fn main() -> ProcExit {
                                     .filter(|state| state.app_id == spec.app.id)
                                     .map(|state| engine::ExistingInstall {
                                         dir: dir.clone(),
-                                        version: state.version,
+                                        version: state.version.clone(),
+                                        scope: state.scope,
                                     }),
                                 None => detect_existing_install(spec, platform.as_ref()),
                             };
@@ -394,6 +419,12 @@ fn gui_update_mode(
             new_version,
             notes_url,
             running_app,
+            mandatory: check
+                .available
+                .as_ref()
+                .map(|r| engine::release_is_mandatory(r, &state.version))
+                .unwrap_or(false),
+            channel: check.channel.clone(),
         },
     })
 }
@@ -419,6 +450,171 @@ fn update_install_dir(
     resolve_install_dir(spec, platform, None)
 }
 
+fn absolutize(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+fn operation_name(args: &InstallerArgs) -> &'static str {
+    if args.uninstall {
+        "uninstall"
+    } else if args.update {
+        "update"
+    } else if args.repair {
+        "repair"
+    } else if args.verify {
+        "verify"
+    } else if args.check_update {
+        "check-update"
+    } else {
+        "install"
+    }
+}
+
+/// Default log: %TEMP%\DropKit\<app-id>-<op>-<stamp>-<pid>.log
+fn default_log_path(app_id: &str, operation: &str) -> PathBuf {
+    std::env::temp_dir().join("DropKit").join(format!(
+        "{app_id}-{operation}-{}-{}.log",
+        engine::timeutil::format_stamp(engine::timeutil::now_unix()),
+        std::process::id()
+    ))
+}
+
+struct OpLog {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    quiet: bool,
+}
+
+impl OpLog {
+    fn open(args: &InstallerArgs, app_id: &str, operation: &str) -> OpLog {
+        let path = match &args.log {
+            Some(path) => absolutize(path),
+            None => default_log_path(app_id, operation),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = if args.log_append {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&path)
+        } else {
+            std::fs::File::create(&path)
+        }
+        .ok();
+        OpLog {
+            file,
+            path,
+            quiet: args.silent,
+        }
+    }
+    fn line(&mut self, msg: &str) {
+        if !self.quiet {
+            println!("{msg}");
+        }
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+fn load_answers(
+    args: &InstallerArgs,
+    spec: &engine::InstallerSpec,
+) -> engine::Result<Option<std::collections::BTreeMap<String, engine::AnswerValue>>> {
+    match &args.answers {
+        Some(path) => Ok(Some(engine::load_answers_file(&absolutize(path), spec)?)),
+        None => Ok(None),
+    }
+}
+
+/// Service account passwords come only from environment variables;
+/// the process copy is cleared after reading.
+fn service_passwords(
+    args: &InstallerArgs,
+) -> engine::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (service, env_name) in &args.service_password_envs {
+        let value = std::env::var(env_name).map_err(|_| {
+            Error::InvalidArgs(format!(
+                "environment variable {env_name} for service {service} is not set"
+            ))
+        })?;
+        std::env::remove_var(env_name);
+        out.insert(service.clone(), value);
+    }
+    Ok(out)
+}
+
+fn write_result(args: &InstallerArgs, result: &engine::audit::OperationResult) {
+    if let Some(path) = &args.result_json {
+        let path = absolutize(path);
+        if let Err(e) = engine::audit::write_result_json(&path, result) {
+            eprintln!("warning: cannot write result json {}: {e}", path.display());
+        }
+    }
+}
+
+fn run_verify(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
+    attach_parent_console();
+    let started = std::time::Instant::now();
+    let self_exe = std::env::current_exe().ok();
+    let result: engine::Result<(String, String, PathBuf, Vec<engine::audit::DriftItem>)> = (|| {
+        let exe = self_exe
+            .clone()
+            .ok_or_else(|| Error::Payload("cannot locate own executable".into()))?;
+        let package = Package::open(&exe)?;
+        let spec = &package.manifest.spec;
+        let dir = update_install_dir(args, spec, platform, self_exe.as_deref());
+        let (state, drift) = verify_install(&dir, platform)?;
+        Ok((spec.app.id.clone(), state.version.clone(), dir, drift))
+    })();
+    match result {
+        Ok((app_id, version, dir, drift)) => {
+            for item in &drift {
+                println!("drift: {} {}", item.kind, item.target);
+            }
+            if drift.is_empty() {
+                println!("verify: no drift");
+            }
+            let exit = if drift.is_empty() { 0 } else { 8 };
+            write_result(
+                args,
+                &engine::audit::OperationResult {
+                    schema: 1,
+                    app_id,
+                    app_version: version,
+                    operation: "verify".into(),
+                    scope: String::new(),
+                    exit_code: exit,
+                    success: drift.is_empty(),
+                    reboot_required: false,
+                    install_dir: dir.to_string_lossy().into_owned(),
+                    previous_version: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    log_path: String::new(),
+                    error: None,
+                    warnings: Vec::new(),
+                    drift,
+                    state_rebuilt: false,
+                },
+            );
+            std::process::exit(exit);
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(e.exit_code() as i32);
+        }
+    }
+}
+
 fn run_check_update(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
     attach_parent_console();
     let result: engine::Result<()> = (|| {
@@ -431,17 +627,16 @@ fn run_check_update(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
         let package = Package::open(&exe)?;
         let spec = &package.manifest.spec;
         let dir = update_install_dir(args, spec, platform, Some(&exe));
-        let mut log_file: Option<std::fs::File> = None;
-        if let Some(log_path) = &args.log {
-            log_file = Some(std::fs::File::create(log_path)?);
-        }
-        let mut log = |msg: &str| {
-            println!("{msg}");
-            if let Some(f) = log_file.as_mut() {
-                let _ = writeln!(f, "{msg}");
-            }
+        let mut oplog = OpLog::open(args, &spec.app.id, "check-update");
+        let mut log = |msg: &str| oplog.line(msg);
+        let options = UpdateOptions {
+            feed_override: args.feed.clone(),
+            channel: args.channel.clone(),
+            ignore_rollout: args.ignore_rollout,
+            native_arch: platform.native_arch(),
+            disable_hooks: args.disable_hooks,
         };
-        check_update(spec, &dir, args.feed.as_deref(), &mut log).map(|_| ())
+        check_update_options(spec, &dir, &options, 900, &mut log).map(|_| ())
     })();
     match result {
         Ok(()) => ProcExit::SUCCESS,
@@ -452,98 +647,275 @@ fn run_check_update(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
     }
 }
 
-/// Phase 1 path: elevate if needed, then install/uninstall with
-/// console (or silent) logging. Behaviour and exit codes unchanged.
+/// Console path: scope decides elevation. User-scope operations
+/// never prompt; machine-scope elevates first (UAC refusal is
+/// exit 3). Silent/passive failures always exit non-zero, and
+/// `/result-json` is written on success and failure alike.
 fn run_console(args: &InstallerArgs, platform: &dyn Platform) -> ProcExit {
     attach_parent_console();
-    // Per-machine install: elevate first, before touching anything.
-    // The /elevated marker prevents an elevation loop if the relaunched
-    // process still reports non-admin.
-    if !platform.is_admin() {
+    let started = std::time::Instant::now();
+    let operation = operation_name(args);
+    let self_exe = std::env::current_exe().ok();
+
+    // Resolve what we can before elevation: package spec (install,
+    // update, repair), install state (uninstall, update, repair).
+    let package = self_exe.as_ref().and_then(|exe| Package::open(exe).ok());
+    let spec = package.as_ref().map(|p| p.manifest.spec.clone());
+    let app_id = spec
+        .as_ref()
+        .map(|s| s.app.id.clone())
+        .unwrap_or_else(|| "dropkit".to_string());
+    let app_version = spec
+        .as_ref()
+        .map(|s| s.app.version.clone())
+        .unwrap_or_default();
+    let target_dir: Option<PathBuf> = if args.uninstall {
+        args.dir.clone().or_else(|| {
+            self_exe
+                .as_ref()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        })
+    } else if let Some(spec) = &spec {
+        Some(update_install_dir(
+            args,
+            spec,
+            platform,
+            self_exe.as_deref(),
+        ))
+    } else {
+        args.dir.clone()
+    };
+    let state = target_dir
+        .as_ref()
+        .and_then(|dir| InstalledState::load(dir));
+
+    // Scope resolution for the elevation decision.
+    let scope: Option<InstallScope> = if args.uninstall || args.update || args.repair {
+        state.as_ref().map(|s| s.scope).or(args.scope)
+    } else if let Some(spec) = &spec {
+        match resolve_scope(
+            spec,
+            args.scope,
+            &engine::detect_existing_installs(spec, platform),
+            false,
+        ) {
+            Ok(scope) => Some(scope),
+            Err(e) => {
+                // Surface scope errors (e.g. both scopes exist and
+                // silent without /scope) without a UAC prompt.
+                let mut oplog = OpLog::open(args, &app_id, operation);
+                oplog.line(&format!("error: {e}"));
+                write_result(
+                    args,
+                    &engine::audit::OperationResult {
+                        schema: 1,
+                        app_id: app_id.clone(),
+                        app_version: app_version.clone(),
+                        operation: operation.to_string(),
+                        scope: String::new(),
+                        exit_code: e.exit_code() as i32,
+                        success: false,
+                        reboot_required: false,
+                        install_dir: target_dir
+                            .as_ref()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        previous_version: state.as_ref().map(|s| s.version.clone()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        log_path: oplog.path.to_string_lossy().into_owned(),
+                        error: Some(engine::audit::ResultError {
+                            code: engine::audit::error_code(&e),
+                            message: e.to_string(),
+                            phase: "scope".into(),
+                        }),
+                        warnings: Vec::new(),
+                        drift: Vec::new(),
+                        state_rebuilt: false,
+                    },
+                );
+                std::process::exit(e.exit_code() as i32);
+            }
+        }
+    } else {
+        args.scope
+    };
+
+    if scope != Some(InstallScope::User) && !platform.is_admin() {
         if args.elevated {
             eprintln!("still not running as administrator after elevation");
             return ProcExit::from(ExitCode::ElevationFailed as u8);
         }
-        return match platform.elevate_and_rerun() {
-            Ok(code) => ProcExit::from(code.clamp(0, 255) as u8),
+        match platform.elevate_and_rerun() {
+            Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("{e}");
-                ProcExit::from(e.exit_code() as u8)
-            }
-        };
-    }
-
-    let mut log_file: Option<std::fs::File> = None;
-    if let Some(log_path) = &args.log {
-        match std::fs::File::create(log_path) {
-            Ok(f) => log_file = Some(f),
-            Err(e) => {
-                eprintln!("cannot create log file {}: {e}", log_path.display());
-                return ProcExit::from(ExitCode::GenericFailure as u8);
+                std::process::exit(e.exit_code() as i32);
             }
         }
     }
-    let silent = args.silent;
-    let mut log = |msg: &str| {
-        if !silent {
-            println!("{msg}");
-        }
-        if let Some(f) = log_file.as_mut() {
-            let _ = writeln!(f, "{msg}");
-        }
-    };
 
-    let self_exe = std::env::current_exe().ok();
-    let result: engine::Result<()> = (|| {
+    let mut oplog = OpLog::open(args, &app_id, operation);
+    oplog.line(&format!(
+        "dropkit {operation} app={app_id} version={app_version} scope={} lang={} txn={}",
+        scope.map(|s| s.as_str()).unwrap_or(""),
+        args.lang.as_deref().unwrap_or(""),
+        engine::protocol::random_hex(6)
+    ));
+    let reboot_required = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut drift: Vec<engine::audit::DriftItem> = Vec::new();
+    let mut state_rebuilt = false;
+    let previous_version = state.as_ref().map(|s| s.version.clone());
+
+    let result: engine::Result<PathBuf> = (|| {
         if args.update {
-            let exe = self_exe
+            let spec = spec
                 .clone()
-                .ok_or_else(|| Error::Payload("cannot locate own executable".into()))?;
-            let package = Package::open(&exe)?;
-            let spec = &package.manifest.spec;
-            let dir = update_install_dir(args, spec, platform, self_exe.as_deref());
-            apply_update(spec, &dir, platform, args.feed.as_deref(), &mut log).map(|_| ())
-        } else if args.uninstall {
-            // Uninstall needs the install dir: explicit /dir, or the
-            // directory this uninstall.exe lives in.
-            let dir: PathBuf = match &args.dir {
-                Some(d) => d.clone(),
-                None => self_exe
-                    .as_ref()
-                    .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                    .ok_or_else(|| {
-                        Error::InvalidArgs("cannot determine install directory".into())
-                    })?,
+                .ok_or_else(|| Error::Payload("update needs a packaged installer".into()))?;
+            let dir = target_dir
+                .clone()
+                .ok_or_else(|| Error::InvalidArgs("cannot determine install directory".into()))?;
+            let options = UpdateOptions {
+                feed_override: args.feed.clone(),
+                channel: args.channel.clone(),
+                ignore_rollout: args.ignore_rollout,
+                native_arch: platform.native_arch(),
+                disable_hooks: args.disable_hooks,
             };
-            uninstall(&dir, platform, &mut log)
+            let mut log = |msg: &str| oplog.line(msg);
+            engine::apply_update_options(&spec, &dir, platform, &options, &mut log, &mut |_| {})?;
+            Ok(dir)
+        } else if args.uninstall {
+            let dir = target_dir
+                .clone()
+                .ok_or_else(|| Error::InvalidArgs("cannot determine install directory".into()))?;
+            let options = UninstallOptions {
+                keep_user_data: args.keep_user_data,
+                spec: spec.clone(),
+                disable_hooks: args.disable_hooks,
+                language: args.lang.clone(),
+                audit_dir: None,
+                reboot_required: reboot_required.clone(),
+            };
+            let mut log = |msg: &str| oplog.line(msg);
+            uninstall_with_options(&dir, platform, &options, &mut log, &mut |_| {})?;
+            Ok(dir)
         } else {
             let exe = self_exe
                 .clone()
                 .ok_or_else(|| Error::Payload("cannot locate own executable".into()))?;
             let mut package = Package::open(&exe)?;
+            let answers = load_answers(args, &package.manifest.spec)?;
             let options = InstallOptions {
-                dir_override: args.dir.clone(),
+                dir_override: if args.repair {
+                    target_dir.clone()
+                } else {
+                    args.dir.clone()
+                },
                 components: args.components.clone(),
                 allow_downgrade: args.allow_downgrade,
                 self_exe: self_exe.clone(),
-                fail_after_steps: None,
-                desktop_shortcut: None,
-                start_menu_shortcut: None,
-                answers: None,
+                answers,
+                scope,
+                interactive: false,
+                language: args.lang.clone(),
+                system_language: platform.system_language(),
+                disable_hooks: args.disable_hooks,
+                force_adopt_services: args.force_adopt_services.clone(),
+                service_accounts: args.service_accounts.iter().cloned().collect(),
+                service_passwords: service_passwords(args)?,
+                repair: args.repair,
+                reboot_required: reboot_required.clone(),
+                warnings: warnings.clone(),
+                ..Default::default()
             };
-            install(&mut package, platform, &options, &mut log).map(|_| ())
+            let mut log = |msg: &str| oplog.line(msg);
+            if args.repair {
+                let dir = target_dir.clone().ok_or_else(|| {
+                    Error::InvalidArgs("cannot determine install directory".into())
+                })?;
+                let outcome = repair_install(
+                    &mut package,
+                    &dir,
+                    platform,
+                    &options,
+                    &mut log,
+                    &mut |_| {},
+                )?;
+                drift = outcome.drift;
+                state_rebuilt = outcome.state_rebuilt;
+                Ok(dir)
+            } else {
+                let installed = install(&mut package, platform, &options, &mut log)?;
+                Ok(installed.install_dir.clone())
+            }
         }
     })();
 
+    let reboot = reboot_required.load(std::sync::atomic::Ordering::SeqCst);
+    let warning_list = warnings.lock().map(|w| w.clone()).unwrap_or_default();
+    let (exit_code, error) = match &result {
+        Ok(_) => (
+            if reboot && !args.forcerestart {
+                3010
+            } else {
+                0
+            },
+            None,
+        ),
+        Err(e) => (
+            e.exit_code() as i32,
+            Some(engine::audit::ResultError {
+                code: engine::audit::error_code(e),
+                message: e.to_string(),
+                phase: operation.to_string(),
+            }),
+        ),
+    };
+    oplog.line(&format!(
+        "exit={exit_code} duration_ms={}",
+        started.elapsed().as_millis()
+    ));
+    write_result(
+        args,
+        &engine::audit::OperationResult {
+            schema: 1,
+            app_id: app_id.clone(),
+            app_version: app_version.clone(),
+            operation: operation.to_string(),
+            scope: scope.map(|s| s.as_str().to_string()).unwrap_or_default(),
+            exit_code,
+            success: result.is_ok(),
+            reboot_required: reboot,
+            install_dir: result
+                .as_ref()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| {
+                    target_dir
+                        .as_ref()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+            previous_version,
+            duration_ms: started.elapsed().as_millis() as u64,
+            log_path: oplog.path.to_string_lossy().into_owned(),
+            error,
+            warnings: warning_list,
+            drift,
+            state_rebuilt,
+        },
+    );
     match result {
-        Ok(()) => ProcExit::SUCCESS,
+        Ok(_) => {
+            if reboot && args.forcerestart && (args.silent || args.passive) {
+                platform.request_restart();
+            }
+            std::process::exit(exit_code);
+        }
         Err(e) => {
-            log(&format!("error: {e}"));
-            if !silent {
+            if !args.silent {
                 eprintln!("error: {e}");
             }
-            // Exit codes above 255 (3010) cannot pass through
-            // std::process::ExitCode; use process::exit for exactness.
             std::process::exit(e.exit_code() as i32);
         }
     }

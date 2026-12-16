@@ -53,8 +53,155 @@ pub struct InstallerSpec {
     /// Unlike the rest of the schema (unknown fields are errors, to catch
     /// typos), anything under `[extensions]` is accepted and carried
     /// into the manifest verbatim.
+    /// `[[environment]]` environment-variable integration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<EnvironmentEntry>,
+    /// `[[services]]` Windows service integration (machine scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceEntry>,
+    /// `[[firewall_rules]]` Windows Firewall integration (machine).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub firewall_rules: Vec<FirewallRule>,
+    /// `[[hooks]]` restricted declarative hooks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookEntry>,
+    /// `[winget]` pack-time manifest metadata; stripped from packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winget: Option<WingetConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+/// Install-scope policy declared by the package (`[app] scope`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScopePolicy {
+    #[default]
+    Machine,
+    User,
+    Both,
+}
+
+/// The scope one run actually installs to, resolved before any write.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallScope {
+    #[default]
+    Machine,
+    User,
+}
+
+impl InstallScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InstallScope::Machine => "machine",
+            InstallScope::User => "user",
+        }
+    }
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "machine" => Some(InstallScope::Machine),
+            "user" => Some(InstallScope::User),
+            _ => None,
+        }
+    }
+    pub fn hive(&self) -> &'static str {
+        match self {
+            InstallScope::Machine => "HKLM",
+            InstallScope::User => "HKCU",
+        }
+    }
+}
+
+/// Payload architecture declaration (`[app] arch`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppArch {
+    #[default]
+    X64,
+    Arm64,
+    Any,
+}
+
+impl AppArch {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AppArch::X64 => "x64",
+            AppArch::Arm64 => "arm64",
+            AppArch::Any => "any",
+        }
+    }
+}
+
+/// Publisher text that may be one string for every language or an
+/// inline table keyed by BCP 47 tag:
+/// `title = { "zh-CN" = "...", "en-US" = "..." }`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum LocalizedText {
+    Text(String),
+    Map(BTreeMap<String, String>),
+}
+
+impl Default for LocalizedText {
+    fn default() -> Self {
+        LocalizedText::Text(String::new())
+    }
+}
+impl From<&str> for LocalizedText {
+    fn from(v: &str) -> Self {
+        LocalizedText::Text(v.to_string())
+    }
+}
+impl From<String> for LocalizedText {
+    fn from(v: String) -> Self {
+        LocalizedText::Text(v)
+    }
+}
+impl LocalizedText {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            LocalizedText::Text(v) => v.is_empty(),
+            LocalizedText::Map(m) => m.values().all(|v| v.is_empty()),
+        }
+    }
+    /// Language-neutral text: the plain string, or en-US / first entry.
+    pub fn default_text(&self) -> &str {
+        match self {
+            LocalizedText::Text(v) => v,
+            LocalizedText::Map(m) => m
+                .get("en-US")
+                .or_else(|| m.values().next())
+                .map(|v| v.as_str())
+                .unwrap_or(""),
+        }
+    }
+    pub fn resolve(&self, lang: &str) -> &str {
+        match self {
+            LocalizedText::Text(v) => v,
+            LocalizedText::Map(m) => {
+                if let Some(v) = m.get(lang) {
+                    return v;
+                }
+                let primary = lang.split('-').next().unwrap_or(lang);
+                if let Some((_, v)) = m.iter().find(|(k, _)| k.split('-').next() == Some(primary)) {
+                    return v;
+                }
+                self.default_text()
+            }
+        }
+    }
+    pub fn entries(&self) -> Vec<(&str, &str)> {
+        match self {
+            LocalizedText::Text(v) => vec![("", v.as_str())],
+            LocalizedText::Map(m) => m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+        }
+    }
+}
+impl std::fmt::Display for LocalizedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.default_text())
+    }
 }
 
 /// Highest config `schema_version` this engine understands.
@@ -81,11 +228,45 @@ pub struct UpdateConfig {
     /// Release channel, e.g. "stable" (default) or "beta".
     #[serde(default)]
     pub channel: Option<String>,
+    /// Require an Ed25519-signed feed. Default: true when any public
+    /// key is configured, false otherwise (legacy behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_signature: Option<bool>,
+    /// Main Ed25519 trust anchor, 64 lowercase hex chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Additional trust anchors (key rotation / per-channel keys).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<UpdateKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateKey {
+    pub public_key: String,
+    /// Channels this key may sign; empty means every channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
 }
 
 impl UpdateConfig {
     pub fn channel(&self) -> &str {
         self.channel.as_deref().unwrap_or("stable")
+    }
+    pub fn trust_keys(&self) -> Vec<UpdateKey> {
+        let mut keys = Vec::new();
+        if let Some(public_key) = &self.public_key {
+            keys.push(UpdateKey {
+                public_key: public_key.clone(),
+                channels: Vec::new(),
+            });
+        }
+        keys.extend(self.keys.iter().cloned());
+        keys
+    }
+    pub fn signature_required(&self) -> bool {
+        self.require_signature
+            .unwrap_or_else(|| !self.trust_keys().is_empty())
     }
 }
 
@@ -138,8 +319,17 @@ pub struct UiConfig {
     /// License text file, relative to the config file directory. Read at
     /// pack time into the manifest (`license_text`) for the wizard's
     /// license page; the path itself is not needed at install time.
+    /// License file path, or a per-language table of paths.
     #[serde(default)]
-    pub license: Option<String>,
+    pub license: Option<LocalizedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    /// Languages shipped with the package (from `locales/` or
+    /// `locale_files`); zh-CN/en-US are always built in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locale_files: Vec<String>,
     /// Minimum progress-page display time in the GUI front ends
     /// (smooth percent sweep + delayed done page). Default
     /// [`DEFAULT_MIN_PROGRESS_MS`]; `0` disables. Capped at 30000 by
@@ -167,16 +357,16 @@ pub struct CustomPageDef {
     #[serde(default)]
     pub kind: CustomPageKind,
     #[serde(default)]
-    pub title: String,
+    pub title: LocalizedText,
     #[serde(default)]
-    pub body: String,
+    pub body: LocalizedText,
     /// Text pages must be non-empty; radio pages must have a
     /// selection. Checkbox/info pages ignore it.
     #[serde(default)]
     pub required: bool,
     /// Text input placeholder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
+    pub placeholder: Option<LocalizedText>,
     /// Text default value, or the default radio option id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
@@ -199,9 +389,9 @@ pub enum CustomPageKind {
 pub struct CustomPageOption {
     pub id: String,
     #[serde(default)]
-    pub label: String,
+    pub label: LocalizedText,
     #[serde(default)]
-    pub description: String,
+    pub description: LocalizedText,
     /// Initially selected (checkbox; for radio at most one).
     #[serde(default)]
     pub default: bool,
@@ -224,6 +414,9 @@ impl Default for UiConfig {
         UiConfig {
             mode: UiMode::default(),
             license: None,
+            default_language: None,
+            languages: Vec::new(),
+            locale_files: Vec::new(),
             min_progress_ms: DEFAULT_MIN_PROGRESS_MS,
             pages: Vec::new(),
         }
@@ -277,6 +470,28 @@ pub struct App {
     /// a close badge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uninstaller_icon: Option<String>,
+    /// Install scope policy: machine (default), user, or both.
+    #[serde(default)]
+    pub scope: ScopePolicy,
+    /// Default choice when scope = "both" (default: user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scope: Option<InstallScope>,
+    /// User-scope install directory template; may contain
+    /// `{LocalAppData}` / `{AppData}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_install_dir: Option<String>,
+    /// Payload architecture: x64 (default), arm64, or any.
+    #[serde(default)]
+    pub arch: AppArch,
+    /// Product URL, shown in the uninstall list (URLInfoAbout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Fail the operation when the audit log cannot be written.
+    #[serde(default)]
+    pub audit_required: bool,
+    /// Chain audit lines with prev_hash for tamper evidence.
+    #[serde(default)]
+    pub audit_hash_chain: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -297,9 +512,9 @@ pub struct FileEntry {
 pub struct ComponentDef {
     pub id: String,
     #[serde(default)]
-    pub title: String,
+    pub title: LocalizedText,
     #[serde(default)]
-    pub description: String,
+    pub description: LocalizedText,
     #[serde(default)]
     pub required: bool,
     #[serde(default = "default_true")]
@@ -329,12 +544,16 @@ pub enum ShortcutLocation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Shortcut {
-    pub name: String,
+    pub name: LocalizedText,
     /// Target relative to the install dir.
     pub target: String,
     pub location: ShortcutLocation,
     #[serde(default)]
     pub args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -344,7 +563,7 @@ pub struct Association {
     pub extension: String,
     pub prog_id: String,
     #[serde(default)]
-    pub description: String,
+    pub description: LocalizedText,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -352,7 +571,7 @@ pub struct Association {
 pub struct Protocol {
     pub scheme: String,
     #[serde(default)]
-    pub description: String,
+    pub description: LocalizedText,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -376,7 +595,7 @@ pub struct Autostart {
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
     pub id: String,
-    pub name: String,
+    pub name: LocalizedText,
     /// What to detect. Absent means `custom`, unless `id` is a
     /// known alias (`webview2`, `dotnet`, `windows-app-runtime`,
     /// `vcredist`).
@@ -427,6 +646,38 @@ pub struct Dependency {
     /// `{ProgramFiles}` are expanded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// Installing this dependency needs administrator rights. In a
+    /// user-scope install it is then reported (exit 7), not run.
+    #[serde(default)]
+    pub requires_admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_arm64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_arm64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_args_arm64: Option<String>,
+}
+
+impl Dependency {
+    /// (url, sha256, silent_args) for a native architecture, falling
+    /// back to the unsuffixed fields.
+    pub fn source_for_arch(&self, arch: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
+        if arch == "arm64" {
+            (
+                self.url_arm64.as_deref().or(self.url.as_deref()),
+                self.sha256_arm64.as_deref().or(self.sha256.as_deref()),
+                self.silent_args_arm64
+                    .as_deref()
+                    .or(self.silent_args.as_deref()),
+            )
+        } else {
+            (
+                self.url.as_deref(),
+                self.sha256.as_deref(),
+                self.silent_args.as_deref(),
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -478,6 +729,290 @@ impl Dependency {
                 DependencyAction::Prompt
             })
     }
+}
+
+/// One `[[environment]]` entry: an environment-variable action.
+/// `append`/`prepend` treat the value as one `;`-separated segment
+/// (PATH-style); `set` replaces the whole value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentEntry {
+    pub name: String,
+    /// Segment/value; `{install_dir}` expands at install time,
+    /// `%VAR%` references are kept verbatim (REG_EXPAND_SZ).
+    pub value: String,
+    #[serde(default)]
+    pub action: EnvAction,
+    /// machine/user; absent follows the install scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<InstallScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvAction {
+    #[default]
+    Append,
+    Prepend,
+    Set,
+}
+
+/// One `[[services]]` entry (machine scope only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceEntry {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: LocalizedText,
+    #[serde(default)]
+    pub description: LocalizedText,
+    /// Service binary relative to the install dir; must be a
+    /// packaged file.
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub start: ServiceStart,
+    /// LocalSystem (default), LocalService or NetworkService.
+    /// Custom accounts are injected at install time, never in config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_restart_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub start_after_install: bool,
+    #[serde(default = "default_stop_timeout_ms")]
+    pub stop_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+fn default_stop_timeout_ms() -> u64 {
+    30_000
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceStart {
+    #[default]
+    Auto,
+    DelayedAuto,
+    Manual,
+    Disabled,
+}
+
+impl ServiceStart {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ServiceStart::Auto => "auto",
+            ServiceStart::DelayedAuto => "delayed-auto",
+            ServiceStart::Manual => "manual",
+            ServiceStart::Disabled => "disabled",
+        }
+    }
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(ServiceStart::Auto),
+            "delayed-auto" => Some(ServiceStart::DelayedAuto),
+            "manual" => Some(ServiceStart::Manual),
+            "disabled" => Some(ServiceStart::Disabled),
+            _ => None,
+        }
+    }
+}
+
+/// One `[[firewall_rules]]` entry (machine scope only). The
+/// registered rule name is `DropKit:<app-id>:<name>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallRule {
+    pub name: LocalizedText,
+    #[serde(default = "default_direction")]
+    pub direction: String,
+    #[serde(default = "default_allow")]
+    pub action: String,
+    #[serde(default = "default_tcp")]
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ports: Option<String>,
+    /// Program relative to the install dir; must be packaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+fn default_direction() -> String {
+    "in".into()
+}
+fn default_allow() -> String {
+    "allow".into()
+}
+fn default_tcp() -> String {
+    "tcp".into()
+}
+fn default_profile() -> String {
+    "any".into()
+}
+
+/// One `[[hooks]]` restricted declarative hook. `run` may only
+/// execute a packaged file; `registry_set`/`registry_delete` are
+/// confined to `Software\...` under the install scope's hive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HookEntry {
+    pub id: String,
+    pub phase: HookPhase,
+    pub action: HookAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub run_as: HookRunAs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_name: Option<String>,
+    #[serde(default)]
+    pub value_type: HookValueType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<HookValue>,
+    #[serde(default)]
+    pub ignore_failure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+fn default_hook_timeout_ms() -> u64 {
+    30_000
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPhase {
+    PreInstall,
+    PostInstall,
+    PreUninstall,
+    PostUninstall,
+    PreUpdate,
+    PostUpdate,
+    PreRepair,
+    PostRepair,
+}
+
+impl HookPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HookPhase::PreInstall => "pre_install",
+            HookPhase::PostInstall => "post_install",
+            HookPhase::PreUninstall => "pre_uninstall",
+            HookPhase::PostUninstall => "post_uninstall",
+            HookPhase::PreUpdate => "pre_update",
+            HookPhase::PostUpdate => "post_update",
+            HookPhase::PreRepair => "pre_repair",
+            HookPhase::PostRepair => "post_repair",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookAction {
+    Run,
+    RegistrySet,
+    RegistryDelete,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HookRunAs {
+    #[default]
+    Elevated,
+    User,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HookValueType {
+    #[default]
+    String,
+    ExpandString,
+    Dword,
+    Qword,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum HookValue {
+    Text(String),
+    Int(i64),
+}
+
+/// `[winget]` pack-time metadata for `dropkit winget`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WingetConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_support_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copyright_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moniker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_explicit_upgrade: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<WingetDependency>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WingetDependency {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
 }
 
 /// A download/feed source is acceptable when it is HTTPS, a
@@ -634,7 +1169,7 @@ impl InstallerSpec {
             }
         }
         for s in &self.shortcuts {
-            if s.name.trim().is_empty() {
+            if s.name.default_text().trim().is_empty() {
                 errs.push("shortcuts.name must not be empty".into());
             }
             if !is_safe_relative(&s.target) {
@@ -689,10 +1224,12 @@ impl InstallerSpec {
             ));
         }
         if let Some(license) = &self.ui.license {
-            if !is_safe_relative(license) {
-                errs.push(format!(
-                    "ui.license '{license}' must be a safe relative path (relative to the config file, no '..', no absolute paths)"
-                ));
+            for (_, path) in license.entries() {
+                if !is_safe_relative(path) {
+                    errs.push(format!(
+                        "ui.license '{path}' must be a safe relative path (relative to the config file, no '..', no absolute paths)"
+                    ));
+                }
             }
         }
         for (field, icon) in [
@@ -796,7 +1333,7 @@ impl InstallerSpec {
             if !dependency_ids.insert(d.id.clone()) {
                 errs.push(format!("duplicate dependency id '{}'", d.id));
             }
-            if d.name.trim().is_empty() {
+            if d.name.default_text().trim().is_empty() {
                 errs.push(format!("dependency '{}' name must not be empty", d.id));
             }
             if let Some(min) = &d.min_version {
@@ -852,10 +1389,454 @@ impl InstallerSpec {
             }
         }
 
+        self.validate_v05(&mut errs, &component_ids);
         if errs.is_empty() {
             Ok(())
         } else {
             Err(Error::Config(errs))
+        }
+    }
+
+    /// Warnings that do not block packaging (validate prints them).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for env in &self.environment {
+            if env.action == EnvAction::Set && env.name.eq_ignore_ascii_case("PATH") {
+                out.push("environment PATH action=set replaces the whole PATH".into());
+            }
+        }
+        if self.app.scope != ScopePolicy::Machine
+            && self
+                .dependencies
+                .iter()
+                .any(|d| d.effective_action() == DependencyAction::Install)
+        {
+            out.push("user-scope installs run dependency installers without elevation; they must support per-user install".into());
+        }
+        for (lang, table) in &self.strings {
+            for key in table.keys() {
+                if !crate::i18n::STRING_KEYS.contains(&key.as_str()) {
+                    out.push(format!(
+                        "strings.{lang} key '{key}' is not a known wizard string key"
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Check service/firewall/hook programs against the collected
+    /// destination set (pack time, when the file list is known).
+    pub fn validate_collected(&self, dests: &[String]) -> Result<()> {
+        let has = |rel: &str| {
+            let norm = rel.replace('\\', "/");
+            dests.iter().any(|d| d.eq_ignore_ascii_case(&norm))
+        };
+        let mut errs = Vec::new();
+        for svc in &self.services {
+            if !has(&svc.binary) {
+                errs.push(format!(
+                    "services '{}' binary '{}' is not a packaged file",
+                    svc.name, svc.binary
+                ));
+            }
+        }
+        for rule in &self.firewall_rules {
+            if let Some(program) = &rule.program {
+                if !has(program) {
+                    errs.push(format!(
+                        "firewall_rules '{}' program '{program}' is not a packaged file",
+                        rule.name
+                    ));
+                }
+            }
+        }
+        for hook in &self.hooks {
+            if let Some(program) = &hook.program {
+                if !has(program) {
+                    errs.push(format!(
+                        "hooks '{}' program '{program}' is not a packaged file",
+                        hook.id
+                    ));
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Config(errs))
+        }
+    }
+
+    fn validate_v05(&self, errs: &mut Vec<String>, component_ids: &HashSet<String>) {
+        let app = &self.app;
+        if app.default_scope.is_some() && app.scope != ScopePolicy::Both {
+            errs.push("app.default_scope is only meaningful with scope = \"both\"".into());
+        }
+        if let Some(dir) = &app.install_dir {
+            if dir.contains("{LocalAppData}") || dir.contains("{AppData}") {
+                errs.push("app.install_dir must not contain {LocalAppData}/{AppData}; use user_install_dir".into());
+            }
+            if app.scope == ScopePolicy::User && dir.contains("{ProgramFiles}") {
+                errs.push("app.scope = \"user\" but install_dir contains {ProgramFiles}; use user_install_dir".into());
+            }
+        }
+        if let Some(dir) = &app.user_install_dir {
+            if dir.trim().is_empty() || dir.contains("{ProgramFiles}") {
+                errs.push(
+                    "app.user_install_dir must not be empty or contain {ProgramFiles}".into(),
+                );
+            }
+        }
+        if let Some(url) = &app.url {
+            if !url.starts_with("https://") {
+                errs.push("app.url must be an https:// URL".into());
+            }
+        }
+        let check_component = |errs: &mut Vec<String>,
+                               what: &str,
+                               component: &Option<String>,
+                               condition: &Option<String>| {
+            if let Some(c) = component {
+                if !component_ids.contains(c) {
+                    errs.push(format!("{what} references unknown component '{c}'"));
+                }
+            }
+            if let Some(condition) = condition {
+                if parse_condition(condition).is_none() {
+                    errs.push(format!(
+                        "{what} condition '{condition}' must look like 'arch=x64' or 'os=windows'"
+                    ));
+                }
+            }
+        };
+        // environment
+        let mut env_sets: HashSet<String> = HashSet::new();
+        for env in &self.environment {
+            if env.name.trim().is_empty() || env.name.contains('=') {
+                errs.push(format!("environment name '{}' is invalid", env.name));
+            }
+            if env.value.contains(';') {
+                errs.push(format!(
+                    "environment '{}' value must not contain ';'",
+                    env.name
+                ));
+            }
+            if env.action == EnvAction::Set
+                && !env_sets.insert(format!("{:?}:{}", env.scope, env.name.to_ascii_lowercase()))
+            {
+                errs.push(format!(
+                    "environment '{}' has two set actions for one scope",
+                    env.name
+                ));
+            }
+            check_component(errs, "environment entry", &env.component, &env.condition);
+        }
+        // services / firewall: machine only
+        if app.scope == ScopePolicy::User
+            && (!self.services.is_empty() || !self.firewall_rules.is_empty())
+        {
+            errs.push("[[services]]/[[firewall_rules]] require machine scope; app.scope = \"user\" cannot declare them".into());
+        }
+        let mut svc_names = HashSet::new();
+        for svc in &self.services {
+            if svc.name.is_empty()
+                || !svc
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                errs.push(format!(
+                    "services name '{}' may only contain letters, digits, '-', '_' and '.'",
+                    svc.name
+                ));
+            }
+            if !svc_names.insert(svc.name.to_ascii_lowercase()) {
+                errs.push(format!("duplicate service name '{}'", svc.name));
+            }
+            if !is_safe_relative(&svc.binary) {
+                errs.push(format!(
+                    "services '{}' binary must be a safe relative path",
+                    svc.name
+                ));
+            }
+            if let Some(account) = &svc.account {
+                if !matches!(
+                    account.as_str(),
+                    "LocalSystem" | "LocalService" | "NetworkService"
+                ) {
+                    errs.push(format!("services '{}' account '{account}' is not a built-in account; inject custom accounts with /service-account", svc.name));
+                }
+            }
+            if !(1000..=120_000).contains(&svc.stop_timeout_ms) {
+                errs.push(format!(
+                    "services '{}' stop_timeout_ms must be 1000..=120000",
+                    svc.name
+                ));
+            }
+            check_component(errs, "service entry", &svc.component, &svc.condition);
+        }
+        let mut fw_names = HashSet::new();
+        for rule in &self.firewall_rules {
+            let name = rule.name.default_text();
+            if name.trim().is_empty() {
+                errs.push("firewall_rules name must not be empty".into());
+            }
+            if !fw_names.insert(name.to_ascii_lowercase()) {
+                errs.push(format!("duplicate firewall rule name '{name}'"));
+            }
+            if !matches!(rule.direction.as_str(), "in" | "out")
+                || !matches!(rule.action.as_str(), "allow" | "block")
+                || !matches!(rule.protocol.as_str(), "tcp" | "udp" | "any")
+                || !matches!(
+                    rule.profile.as_str(),
+                    "domain" | "private" | "public" | "any"
+                )
+            {
+                errs.push(format!(
+                    "firewall_rules '{name}' has an invalid direction/action/protocol/profile"
+                ));
+            }
+            if rule.program.is_none() && rule.local_ports.is_none() {
+                errs.push(format!(
+                    "firewall_rules '{name}' needs program and/or local_ports"
+                ));
+            }
+            if rule.protocol == "any" && rule.local_ports.is_some() {
+                errs.push(format!(
+                    "firewall_rules '{name}' protocol=any must not set local_ports"
+                ));
+            }
+            if let Some(ports) = &rule.local_ports {
+                for part in ports.split(',') {
+                    let valid = match part.trim().split_once('-') {
+                        Some((a, b)) => {
+                            matches!((a.parse::<u32>(), b.parse::<u32>()), (Ok(a), Ok(b)) if (1..=65535).contains(&a) && a <= b && b <= 65535)
+                        }
+                        None => part
+                            .trim()
+                            .parse::<u32>()
+                            .map(|v| (1..=65535).contains(&v))
+                            .unwrap_or(false),
+                    };
+                    if !valid {
+                        errs.push(format!(
+                            "firewall_rules '{name}' local_ports '{ports}' is invalid"
+                        ));
+                    }
+                }
+            }
+            if let Some(program) = &rule.program {
+                if !is_safe_relative(program) {
+                    errs.push(format!(
+                        "firewall_rules '{name}' program must be a safe relative path"
+                    ));
+                }
+            }
+            check_component(errs, "firewall rule", &rule.component, &rule.condition);
+        }
+        // hooks
+        let mut hook_ids = HashSet::new();
+        for hook in &self.hooks {
+            if !is_slug(&hook.id) || !hook_ids.insert(hook.id.clone()) {
+                errs.push(format!("hooks id '{}' must be a unique slug", hook.id));
+            }
+            if !(1000..=300_000).contains(&hook.timeout_ms) {
+                errs.push(format!(
+                    "hooks '{}' timeout_ms must be 1000..=300000",
+                    hook.id
+                ));
+            }
+            match hook.action {
+                HookAction::Run => {
+                    match &hook.program {
+                        None => errs.push(format!("hooks '{}' action=run requires program", hook.id)),
+                        Some(program) if !is_safe_relative(program) => {
+                            errs.push(format!("hooks '{}' program must be a packaged relative path (no absolute paths or interpreters)", hook.id))
+                        }
+                        _ => {}
+                    }
+                    if matches!(hook.phase, HookPhase::PreInstall | HookPhase::PreUpdate) {
+                        errs.push(format!("hooks '{}' run hooks cannot run in pre_install/pre_update (files are not on disk yet)", hook.id));
+                    }
+                    if hook.run_as == HookRunAs::User
+                        && !matches!(
+                            hook.phase,
+                            HookPhase::PostInstall | HookPhase::PostUpdate | HookPhase::PostRepair
+                        )
+                    {
+                        errs.push(format!("hooks '{}' run_as=user is only allowed in post_install/post_update/post_repair", hook.id));
+                    }
+                }
+                HookAction::RegistrySet | HookAction::RegistryDelete => {
+                    match &hook.key {
+                        None => {
+                            errs.push(format!("hooks '{}' registry action requires key", hook.id))
+                        }
+                        Some(key) => {
+                            let lower = key.to_ascii_lowercase();
+                            if !lower.starts_with("software\\")
+                                || lower.starts_with("software\\policies\\")
+                                || lower.contains("currentversion\\run")
+                            {
+                                errs.push(format!("hooks '{}' key must be under Software\\ and outside Policies/Run", hook.id));
+                            }
+                        }
+                    }
+                    if hook.action == HookAction::RegistrySet && hook.value.is_none() {
+                        errs.push(format!("hooks '{}' registry_set requires value", hook.id));
+                    }
+                }
+            }
+            for arg in hook
+                .args
+                .iter()
+                .map(|a| a.as_str())
+                .chain(match &hook.value {
+                    Some(HookValue::Text(v)) => Some(v.as_str()),
+                    _ => None,
+                })
+            {
+                for placeholder in placeholders_in(arg) {
+                    let known = matches!(
+                        placeholder.as_str(),
+                        "install_dir" | "app_id" | "version" | "previous_version"
+                    ) || placeholder
+                        .strip_prefix("answer:")
+                        .map(|id| self.ui.pages.iter().any(|p| p.id == id))
+                        .unwrap_or(false)
+                        || placeholder
+                            .strip_prefix("component:")
+                            .map(|id| component_ids.contains(id))
+                            .unwrap_or(false);
+                    if !known {
+                        errs.push(format!(
+                            "hooks '{}' uses unknown placeholder '{{{placeholder}}}'",
+                            hook.id
+                        ));
+                    }
+                }
+            }
+            check_component(errs, "hook entry", &hook.component, &hook.condition);
+        }
+        // update trust anchors
+        if let Some(update) = &self.update {
+            let keys = update.trust_keys();
+            if update.require_signature == Some(true) && keys.is_empty() {
+                errs.push(
+                    "update.require_signature = true requires public_key or [[update.keys]]".into(),
+                );
+            }
+            let mut seen = HashSet::new();
+            for key in &keys {
+                if !crate::feed_signing::is_valid_public_key_hex(&key.public_key) {
+                    errs.push(
+                        "update public_key must be 64 hex chars encoding a non-weak Ed25519 key"
+                            .into(),
+                    );
+                }
+                if !seen.insert(key.public_key.to_ascii_lowercase()) {
+                    errs.push("update trust keys must not repeat a public key".into());
+                }
+                for channel in &key.channels {
+                    if !is_slug(channel) {
+                        errs.push(format!("update.keys channel '{channel}' must be a slug"));
+                    }
+                }
+            }
+            if let Some(url) = &update.feed_url {
+                let expanded = url.replace("{channel}", "stable").replace("{arch}", "x64");
+                if expanded.contains('{') || expanded.contains('}') {
+                    errs.push(
+                        "update.feed_url placeholders are limited to {channel} and {arch}".into(),
+                    );
+                } else if !is_valid_source(&expanded) {
+                    errs.push(
+                        "update.feed_url must be an https:// URL, a file:// URL or a local path"
+                            .into(),
+                    );
+                }
+            }
+        }
+        // dependencies arch variants
+        for dep in &self.dependencies {
+            if let Some(url) = &dep.url_arm64 {
+                if !is_valid_source(url) {
+                    errs.push(format!(
+                        "dependency '{}' url_arm64 must be https://, file:// or a local path",
+                        dep.id
+                    ));
+                }
+            }
+            if let Some(sha) = &dep.sha256_arm64 {
+                if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                    errs.push(format!(
+                        "dependency '{}' sha256_arm64 must be 64 hex chars",
+                        dep.id
+                    ));
+                }
+            }
+            if dep.effective_action() == DependencyAction::Install {
+                for arch in ["x64", "arm64"] {
+                    let (url, sha, _) = dep.source_for_arch(arch);
+                    // Only require the arm64 pair when an arm64 variant
+                    // is partially declared; otherwise it falls back.
+                    let partial_arm =
+                        arch == "arm64" && (dep.url_arm64.is_some() ^ dep.sha256_arm64.is_some());
+                    if partial_arm || (arch == "x64" && (url.is_none() || sha.is_none())) {
+                        errs.push(format!(
+                            "dependency '{}' action=install requires url+sha256 for {arch}",
+                            dep.id
+                        ));
+                    }
+                }
+            }
+        }
+        // ui languages
+        for lang in self
+            .ui
+            .languages
+            .iter()
+            .chain(self.ui.default_language.iter())
+        {
+            if lang.is_empty() || !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                errs.push(format!("ui language '{lang}' is not a BCP 47 tag"));
+            }
+        }
+        for file in &self.ui.locale_files {
+            if !is_safe_relative(file) {
+                errs.push(format!(
+                    "ui.locale_files '{file}' must be a safe relative path"
+                ));
+            }
+        }
+        // winget
+        if let Some(winget) = &self.winget {
+            if let Some(id) = &winget.package_identifier {
+                if !crate::winget::is_valid_package_identifier(id) {
+                    errs.push(format!(
+                        "winget.package_identifier '{id}' must look like Publisher.Package"
+                    ));
+                }
+            }
+            for (field, value) in [
+                ("publisher_url", &winget.publisher_url),
+                ("publisher_support_url", &winget.publisher_support_url),
+                ("package_url", &winget.package_url),
+                ("license_url", &winget.license_url),
+                ("copyright_url", &winget.copyright_url),
+            ] {
+                if let Some(url) = value {
+                    if !url.starts_with("https://") {
+                        errs.push(format!("winget.{field} must be an https:// URL"));
+                    }
+                }
+            }
+            if let Some(desc) = &winget.short_description {
+                if desc.contains('\n') {
+                    errs.push("winget.short_description must be one line".into());
+                }
+            }
         }
     }
 
@@ -1010,6 +1991,19 @@ impl InstallerSpec {
         }
         Ok(answers)
     }
+}
+
+pub fn placeholders_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let Some(end) = rest[start..].find('}') else {
+            break;
+        };
+        out.push(rest[start + 1..start + end].to_string());
+        rest = &rest[start + end + 1..];
+    }
+    out
 }
 
 /// Parse a component condition `key=value`; only `arch` and `os` keys
@@ -1228,7 +2222,10 @@ source = "app/hello.txt"
             let cfg = format!("{GOOD}\n[ui]\nmode = \"{text}\"\nlicense = \"license.txt\"\n");
             let spec = InstallerSpec::from_toml(&cfg).unwrap();
             assert_eq!(spec.ui.mode, mode);
-            assert_eq!(spec.ui.license.as_deref(), Some("license.txt"));
+            assert_eq!(
+                spec.ui.license.as_ref().map(|l| l.default_text()),
+                Some("license.txt")
+            );
         }
     }
 

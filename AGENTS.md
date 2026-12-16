@@ -8,7 +8,7 @@
 - 双前端图形界面已完成，Actions Windows 真机 GUI 自动化双路径全绿（截图 artifact 留档）。C# WinUI 3 前端（`ui/DropKit.UI`，unpackaged、
   framework-dependent）在 `ui/`，原生回退向导在 stub 里；界面不提权，经命名管道
   JSON 行协议和协调进程通信，提权 worker 执行安装。协议规格见 `docs/前端协议.md`。
-- 定版口径，不要擅自改：只装系统目录、走管理员提权；单文件小体积；打包用 CLI、安装器用参数；支持 Windows 10 1809+ x64；MIT 许可，版权 wzyzy0v0。
+- 定版口径，不要擅自改：安装范围可配（系统目录走管理员提权 / 当前用户免提权 / 两者可选并存，旧配置默认系统范围）；单文件小体积；打包用 CLI、安装器用参数；支持 Windows 10 1809+ x64 与 ARM64；MIT 许可，版权 wzyzy0v0。
 - 规格以本文件和 `docs/` 下文档为准：配置字段见 `docs/配置schema.md`，包布局见 `docs/包格式.md`。改规格先改文档，再改代码，两边对不上算没做完。
 
 ## 目录结构
@@ -20,7 +20,8 @@ crates/
   stub/      Setup.exe 本体薄壳，构建产物名 dropkit-stub.exe。只负责读自身尾部的
              payload、解析参数、调 engine，不写业务逻辑，体积要压住。
   pack/      打包 CLI，构建产物名 dropkit（Windows 下 dropkit.exe）。
-             子命令 init / validate / build / inspect / feed / sign。
+             子命令 init / validate / build / inspect / feed / keygen /
+             verify-feed / winget / sign。
 assets/      logo.svg 源文件、多尺寸 PNG、dropkit.ico（stub 图标）。
 ui/          WinUI 3 前端（C#，DropKit.UI）与图形打包器（DropKit.Builder）。构建见 ui/README.md。
 docs/        配置 schema、包格式、前端协议说明。
@@ -35,7 +36,7 @@ examples/    示例应用，hello-app 是最小可打包例子，CI 也拿它做
 
 - 状态文件 `<安装目录>\.dropkit\state.json`，记装了什么、什么版本、哪些文件和注册表项归它管。
 - 事务日志 `<安装目录>\.dropkit\journal.json`。
-- 卸载器是安装目录下的 `uninstall.exe`（stub 的副本），卸载项登记在 HKLM，DisplayVersion 取配置里的版本号。
+- 卸载器是安装目录下的 `uninstall.exe`（stub 的副本），卸载项按安装范围登记 HKLM 或 HKCU，DisplayVersion 取配置里的版本号，ModifyPath 指向 `/repair`。
 
 ## 约定与红线
 
@@ -73,6 +74,13 @@ cargo clippy --all-targets -- -D warnings
 | --- | --- | --- |
 | 进度/日志回调 | `engine::hooks` 的 `ProgressCallback`/`LogCallback` | 已用 |
 | 自定义安装动作 hook | `engine::hooks::InstallHook`（pre/post install/uninstall，默认空实现） | 调用点已埋，默认零行为变化 |
+| 配置受限 hook | `[[hooks]]` 八阶段，run 打包程序 / registry 白名单键，见 docs/配置schema.md | 已实现，失败退出 9 |
+| 安装范围 | `[app] scope` machine/user/both，`/scope=`，双份并存 | 已实现，用户范围免提权 |
+| 系统集成 | `[[environment]]` / `[[services]]` / `[[firewall_rules]]` 记账进事务与 state | 已实现，冲突退出 10 |
+| repair/verify | `/repair`、`/verify`、ModifyPath | 已实现，漂移退出 8 |
+| feed 签名/通道/灰度 | Ed25519、`dropkit keygen`、`{channel}`/`{arch}`、rollout/mandatory | 已实现 |
+| winget | `dropkit winget` 三清单生成 | 已实现 |
+| 审计日志 | JSON Lines 按范围落盘、轮转、可选哈希链 | 已实现 |
 | 前端协议版本+能力协商 | `engine::protocol`，hello/init 带 `capabilities` 取交集，未知能力/消息/字段忽略 | 已实现 |
 | 自定义向导页 | 协议 `custom_pages` + 配置 `[[ui.pages]]` | 已实现 |
 | 配置 schema 扩展 | `schema_version` + `[extensions]` 任意键命名空间；其余未知字段仍报错防拼写错误 | 已实现 |
@@ -85,7 +93,8 @@ cargo clippy --all-targets -- -D warnings
 
 ## 下一步
 
-- v0.2.0：块级差分增量更新（256 KiB 块、feed 向后兼容）、向导内更新提示（双前端、运行中提示关闭）、打包器保配置（未建模段落逐字保留）、安装器/卸载器线性图标角标与自定义图标、欢迎页高清图标、已有安装自动定位旧目录，均已落地。
+- v0.2.0：块级差分增量更新、向导内更新提示、打包器保配置、图标角标与自定义图标、欢迎页高清图标、已有安装自动定位旧目录，均已落地。
+- v0.5.0：安装范围（user 免提权/both 并存）、ARM64、feed Ed25519 签名与通道/灰度/强制更新、winget 清单、企业静默参数、系统集成（PATH/服务/防火墙）、repair/verify、多语言机制、审计日志、受限 hook，均已落地。待拍板默认：both 默认 user、静默双份无 /scope 退出 2、退出码 8/9/10、审计哈希链默认关、hook run_as 默认 elevated、服务密码只经环境变量、内置语言只发 zh-CN/en-US、/passive 不可取消。签名路线未选，继续自签；feed 签名与 Authenticode 接口做齐。
 - 注意：带图标时 `uninstall.exe` 由卸载 stub 变体加 payload 在安装时组装，不带 Authenticode 签名（无图标时复制 setup 本体、保留签名）；原生回退向导无 DPI awareness，高缩放下由 Windows 整体缩放。
 
 ## 已知的坑
@@ -96,4 +105,4 @@ cargo clippy --all-targets -- -D warnings
 - **提权进程里的 FolderPicker 不好用（已绕开）。** 前端进程不提权，FolderPicker
   在前端里弹是安全的；提权 worker 不碰任何界面。不要把界面挪进提权进程。
 - **Authenticode 签名已兼容。** stub 按 PE 安全目录定位证书表、从其起始处往前找 footer（容忍对齐填充），签名包可正常安装；打包后签名入口与证书配置见 `docs/包格式.md`。已签名的 stub 不能再拿来打包。
-- 提权后当前目录、用户配置目录等路径会变，涉及用户级路径（桌面、开始菜单）时要明确用的是公共目录还是当前用户目录；per-machine 安装默认走公共目录，写代码时别想当然。
+- 提权后当前目录、用户配置目录等路径会变，涉及用户级路径（桌面、开始菜单）时要明确用的是公共目录还是当前用户目录；按安装范围选：machine 走公共目录，user 走当前用户目录，写代码时别想当然。双范围并存时卸载清理必须先验证登记指向本次安装目录，不许误删另一份。

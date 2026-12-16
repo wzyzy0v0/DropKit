@@ -18,9 +18,9 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\dropkit.ico</ApplicationIcon>
 
-    <!-- 只出 x64，与 stub / 安装包的架构口径一致。 -->
-    <Platforms>x64</Platforms>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- x64 与 ARM64 双架构；RID 由构建命令 -r 指定，缺省 win-x64。 -->
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
 
     <UseWinUI>true</UseWinUI>
     <!-- unpackaged：不进 MSIX，协调进程解压到临时目录直接拉起 exe。 -->

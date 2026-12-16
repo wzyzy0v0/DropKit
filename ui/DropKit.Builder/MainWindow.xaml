@@ -70,6 +70,7 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <TextBox x:Name="AppNameBox" Grid.Row="0" Grid.Column="0"
                                          Header="应用名" PlaceholderText="My App"
@@ -180,12 +181,36 @@
                                             VerticalAlignment="Bottom"
                                             AutomationProperties.AutomationId="UninstallerIconBrowseButton" />
                                 </Grid>
+                                <ComboBox x:Name="ScopeBox" Grid.Row="8" Grid.Column="0"
+                                          Header="安装范围" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="ScopeBox">
+                                    <ComboBoxItem Content="所有用户（管理员）" IsSelected="True" />
+                                    <ComboBoxItem Content="仅当前用户（免管理员）" />
+                                    <ComboBoxItem Content="两者可选（默认当前用户）" />
+                                </ComboBox>
+                                <ComboBox x:Name="ArchBox" Grid.Row="8" Grid.Column="1"
+                                          Header="架构" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="ArchBox">
+                                    <ComboBoxItem Content="x64" IsSelected="True" />
+                                    <ComboBoxItem Content="ARM64" />
+                                    <ComboBoxItem Content="通用（any）" />
+                                </ComboBox>
                                 <ComboBox x:Name="UninstallerIconPresetBox" Grid.Row="7" Grid.Column="1"
                                           Header="卸载器图标来源" HorizontalAlignment="Stretch"
                                           AutomationProperties.AutomationId="UninstallerIconPresetBox">
                                     <ComboBoxItem Content="自动合成（加卸载角标）" IsSelected="True" />
                                     <ComboBoxItem Content="自定义图标文件" />
                                 </ComboBox>
+                            </Grid>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="140" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="PublicKeyBox" Grid.Column="0"
+                                         Header="更新签名公钥（dropkit keygen 生成，可选）"
+                                         PlaceholderText="64 位十六进制公钥"
+                                         AutomationProperties.AutomationId="PublicKeyBox" />
                             </Grid>
                             <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>

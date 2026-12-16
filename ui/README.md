@@ -28,7 +28,7 @@ ui/
 | .NET | 10（`net10.0-windows10.0.19041.0`） | 当前 LTS 线，与 Windows App SDK 2.7 支持矩阵对齐；19041 是编译期 API 面，最低运行版本由 `TargetPlatformMinVersion 10.0.17763.0` 保证 Win10 1809+ 定版口径 |
 | Windows App SDK | 2.7.2（NuGet 当前稳定，2026-12-15 核实） | 跟稳定版，不用预览版；目标机需 Windows App Runtime 2.7 框架包 |
 | 部署 | unpackaged（`WindowsPackageType=None`）+ framework-dependent（`WindowsAppSDKSelfContained=false`、`SelfContained=false`） | 自包含约 72MB，与单文件小体积定版口径冲突；框架依赖体积小，运行时缺失时协调进程回退原生界面（双前端策略） |
-| 架构 | x64（`Platforms=x64`、`RuntimeIdentifier=win-x64`） | 与 stub / 安装包架构口径一致 |
+| 架构 | x64 / ARM64（`Platforms=x64;ARM64`，RID 由 `-r` 指定） | 与 stub / 安装包架构口径一致 |
 | 发布形态 | 整目录，不单文件；发布后 ILLink partial 裁投影程序集，不带 PDB | `PublishTrimmed` 要求自包含、与框架依赖冲突，改发布后手动 ILLink：只裁标记可裁剪的 SDK/WinUI 投影库，应用本体作根完整保留；协议序列化手写 JsonObject 不依赖反射。产物目录由 `dropkit build --ui-dir` 整目录打进安装包，GUI 自动化覆盖裁剪后前端 |
 
 ## 构建与发布

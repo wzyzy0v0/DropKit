@@ -17,9 +17,148 @@ pub enum Undo {
     /// Move a backed-up file back over `target` (upgrade overwrite).
     RestoreBackup { backup: PathBuf, target: PathBuf },
     /// Delete a registry key tree we created (Windows; no-op elsewhere).
-    DeleteRegistryKey { key: String },
+    DeleteRegistryKey {
+        key: String,
+        /// Hive the key lives in; absent in old journals = HKLM.
+        #[serde(default = "default_hive")]
+        hive: String,
+    },
     /// Delete one registry value we created (Windows; no-op elsewhere).
-    DeleteRegistryValue { key: String, name: String },
+    DeleteRegistryValue {
+        key: String,
+        name: String,
+        #[serde(default = "default_hive")]
+        hive: String,
+    },
+    /// Restore a registry value to its previous content (None = the
+    /// value did not exist and is deleted).
+    RestoreRegistryValue {
+        hive: String,
+        key: String,
+        name: String,
+        previous: Option<String>,
+        expand: bool,
+    },
+    /// Restore an environment variable to its previous value/type.
+    RestoreEnvironment {
+        scope: crate::config::InstallScope,
+        name: String,
+        previous: Option<String>,
+        expand: bool,
+    },
+    /// Delete a service this transaction created.
+    DeleteService { name: String },
+    /// Restore a service configuration snapshot.
+    RestoreService { snapshot: ServiceSnapshot },
+    /// Delete a firewall rule this transaction created.
+    DeleteFirewallRule { registered_name: String },
+    /// Restore a firewall rule snapshot.
+    RestoreFirewallRule { snapshot: FirewallSnapshot },
+}
+
+pub fn default_hive() -> String {
+    "HKLM".to_string()
+}
+
+/// Service configuration snapshot for journal rollback / repair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ServiceSnapshot {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub binary_path: String,
+    pub start: String,
+    pub account: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub failure_restart_ms: Option<u64>,
+    #[serde(default)]
+    pub running: bool,
+}
+
+/// Firewall rule snapshot for journal rollback / repair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FirewallSnapshot {
+    pub registered_name: String,
+    pub direction: String,
+    pub action: String,
+    pub protocol: String,
+    #[serde(default)]
+    pub local_ports: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    pub profile: String,
+    pub enabled: bool,
+}
+
+/// Ownership ledger for everything written outside the install dir.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct IntegrationState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<EnvRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub firewall_rules: Vec<FirewallRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_values: Vec<RegistryRecord>,
+}
+
+impl IntegrationState {
+    pub fn is_empty(&self) -> bool {
+        self.environment.is_empty()
+            && self.services.is_empty()
+            && self.firewall_rules.is_empty()
+            && self.registry_values.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvRecord {
+    pub name: String,
+    pub scope: crate::config::InstallScope,
+    pub action: String,
+    pub segment: String,
+    pub added: bool,
+    #[serde(default)]
+    pub previous_value: Option<String>,
+    #[serde(default)]
+    pub previous_expand: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ServiceRecord {
+    pub name: String,
+    pub created: bool,
+    pub account: String,
+    pub start: String,
+    pub binary: String,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<ServiceSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FirewallRecord {
+    pub registered_name: String,
+    pub declared_name: String,
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<FirewallSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegistryRecord {
+    pub hive: String,
+    pub key: String,
+    pub value_name: String,
+    #[serde(default)]
+    pub previous_value: Option<String>,
+    #[serde(default)]
+    pub previous_expand: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,6 +244,39 @@ pub struct InstalledState {
     /// state files from older versions.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub answers: std::collections::BTreeMap<String, crate::config::AnswerValue>,
+    /// State schema; absent/0 in old state files, 2 from v0.5.
+    #[serde(default)]
+    pub state_schema: u32,
+    /// Install scope; absent in old state files = machine.
+    #[serde(default)]
+    pub scope: crate::config::InstallScope,
+    /// Payload architecture; absent in old state files = x64.
+    #[serde(default = "default_arch")]
+    pub arch: String,
+    /// SID of the installing user for user-scope installs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_sid: String,
+    /// Wizard language chosen at install time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub language: String,
+    /// Random per-install id for update rollout bucketing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub install_id: String,
+    /// Preferred update channel; empty = the package default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
+    /// Highest verified signed-feed sequence for the channel.
+    #[serde(default)]
+    pub feed_sequence: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub feed_sha256: String,
+    /// System-integration ownership ledger.
+    #[serde(default, skip_serializing_if = "IntegrationState::is_empty")]
+    pub integration: IntegrationState,
+}
+
+fn default_arch() -> String {
+    "x64".to_string()
 }
 
 impl InstalledState {
@@ -117,7 +289,9 @@ impl InstalledState {
         std::fs::create_dir_all(&dir)?;
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| crate::error::Error::Install(format!("state serialize: {e}")))?;
-        std::fs::write(dir.join("state.json"), json)?;
+        let tmp = dir.join(format!("state.json.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, dir.join("state.json"))?;
         Ok(())
     }
 

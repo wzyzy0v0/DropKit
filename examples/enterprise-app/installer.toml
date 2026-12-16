@@ -1,0 +1,75 @@
+# DropKit 企业示例：双范围可选 + 系统集成 + 受限 hook + 签名更新 + winget。
+# 字段说明见 docs/配置schema.md，企业部署见 docs/企业部署.md。
+
+[app]
+name = "Enterprise App"
+version = "1.0.0"
+publisher = "Example"
+id = "com.example.enterprise-app"
+main_exe = "hello.txt"
+scope = "both"
+default_scope = "user"
+arch = "x64"
+url = "https://example.com/enterprise-app"
+
+[[files]]
+source = "app/hello.txt"
+dest = "hello.txt"
+
+[[files]]
+source = "app/service.txt"
+dest = "service.txt"
+
+[[shortcuts]]
+name = { "zh-CN" = "企业应用", "en-US" = "Enterprise App" }
+target = "hello.txt"
+location = "desktop"
+
+# 环境变量：把安装目录加进 PATH（记账，卸载只摘自己加的段）。
+[[environment]]
+name = "PATH"
+action = "append"
+value = "{install_dir}"
+
+# Windows 服务（仅系统范围安装时登记；用户范围跳过并警告）。
+# binary 必须是打包文件，真实应用这里写服务 exe。
+# [[services]]
+# name = "EnterpriseAppService"
+# binary = "service.exe"
+# start = "auto"
+# failure_restart_ms = 5000
+
+# 防火墙规则（仅系统范围，注册名带 DropKit 前缀）。
+# [[firewall_rules]]
+# name = "Enterprise App"
+# direction = "in"
+# protocol = "tcp"
+# local_ports = "18080"
+# profile = "private"
+
+# 受限 hook：只跑安装目录内的打包程序，不走 shell。
+# [[hooks]]
+# id = "init"
+# phase = "post_install"
+# action = "run"
+# program = "init.exe"
+# args = ["--init", "{install_dir}"]
+# timeout_ms = 30000
+
+[ui]
+mode = "auto"
+default_language = "zh-CN"
+languages = ["zh-CN", "en-US"]
+
+# 签名更新：dropkit keygen 生成钥匙，公钥填这里，私钥只在发布机。
+# [update]
+# feed_url = "https://example.com/enterprise-app/{channel}/{arch}/feed.json"
+# channel = "stable"
+# public_key = "<64 位十六进制公钥>"
+# require_signature = true
+
+[winget]
+package_identifier = "Example.EnterpriseApp"
+license = "MIT"
+short_description = "Enterprise App"
+tags = ["utility"]

@@ -7,15 +7,20 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::audit::{append_audit, AuditContext};
 use crate::config::{
-    compare_versions, condition_matches, AnswerValue, CustomPageKind, InstallerSpec,
+    compare_versions, condition_matches_on, AnswerValue, CustomPageKind, HookPhase, InstallScope,
+    InstallerSpec, ScopePolicy,
 };
-use crate::dependencies::{ensure_dependencies, DependencyChecker, SystemDependencyChecker};
+use crate::dependencies::{ensure_dependencies_scoped, DependencyChecker, SystemDependencyChecker};
 use crate::error::{Error, Result};
 use crate::hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
+use crate::integration::{
+    apply_integration, remove_integration, run_config_hooks, stop_services, IntegrationContext,
+};
 use crate::journal::{InstalledState, Journal, Undo};
 use crate::package::Package;
-use crate::platform::{Platform, UninstallInfo};
+use crate::platform::{Platform, UninstallInfo, UserRegistryCleanup};
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
@@ -33,6 +38,36 @@ pub struct InstallOptions {
     /// Custom-page answers from the wizard. `None` (silent
     /// installs) uses the page defaults from the config.
     pub answers: Option<std::collections::BTreeMap<String, AnswerValue>>,
+    /// Explicit scope (`/scope=` or wizard choice). None resolves
+    /// from the package policy and existing installs.
+    pub scope: Option<InstallScope>,
+    /// True for wizard installs (both-scopes-exist is then a choice,
+    /// not an error).
+    pub interactive: bool,
+    pub language: Option<String>,
+    pub system_language: Option<String>,
+    pub disable_hooks: bool,
+    pub force_adopt_services: Vec<String>,
+    pub service_accounts: std::collections::BTreeMap<String, String>,
+    pub service_passwords: std::collections::BTreeMap<String, String>,
+    pub audit_dir: Option<PathBuf>,
+    /// Repair runs pre/post_repair hooks instead of install hooks.
+    pub repair: bool,
+    /// Set when a dependency/service asked for a restart.
+    pub reboot_required: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub warnings: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl InstallOptions {
+    pub fn warn(&self, message: String) {
+        if let Ok(mut warnings) = self.warnings.lock() {
+            warnings.push(message);
+        }
+    }
+    pub fn set_reboot_required(&self) {
+        self.reboot_required
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// One progress update for wizard front ends. `percent` is monotonic
@@ -50,50 +85,151 @@ pub struct Progress {
 pub struct ExistingInstall {
     pub dir: PathBuf,
     pub version: String,
+    pub scope: InstallScope,
 }
 
-/// Locate an existing install of this app: the location recorded
-/// in the system uninstall list first (covers non-default
-/// directories), then the default install directory. A candidate
-/// only counts when its `.dropkit/state.json` exists and names
-/// this app id, so a stale registry entry never redirects an
-/// install into an unrelated folder.
+/// Locate existing installs in both scopes: each scope's uninstall
+/// registration first, then its default directory. A candidate only
+/// counts when its `.dropkit/state.json` names this app id.
+pub fn detect_existing_installs(
+    spec: &InstallerSpec,
+    platform: &dyn Platform,
+) -> Vec<ExistingInstall> {
+    let mut out: Vec<ExistingInstall> = Vec::new();
+    for scope in [InstallScope::Machine, InstallScope::User] {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = platform.registered_install_location_scoped(&spec.app.id, scope) {
+            candidates.push(dir);
+        }
+        let default_dir = default_install_dir_for_scope(spec, platform, scope);
+        if !candidates.contains(&default_dir) {
+            candidates.push(default_dir);
+        }
+        for dir in candidates {
+            if out.iter().any(|e| e.dir == dir) {
+                continue;
+            }
+            if let Some(state) = InstalledState::load(&dir) {
+                if state.app_id == spec.app.id {
+                    out.push(ExistingInstall {
+                        dir,
+                        version: state.version,
+                        scope: state.scope,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn detect_existing_install(
     spec: &InstallerSpec,
     platform: &dyn Platform,
 ) -> Option<ExistingInstall> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = platform.registered_install_location(&spec.app.id) {
-        candidates.push(dir);
+    let installs = detect_existing_installs(spec, platform);
+    let preferred = spec.app.default_scope.unwrap_or(InstallScope::User);
+    installs
+        .iter()
+        .find(|e| e.scope == preferred)
+        .cloned()
+        .or_else(|| installs.into_iter().next())
+}
+
+/// Resolve the scope for one run. Explicit `/scope=` must fit the
+/// package policy; one existing install is upgraded in its scope;
+/// two existing installs need an explicit choice in silent mode.
+pub fn resolve_scope(
+    spec: &InstallerSpec,
+    requested: Option<InstallScope>,
+    existing: &[ExistingInstall],
+    interactive: bool,
+) -> Result<InstallScope> {
+    let policy = spec.app.scope;
+    if let Some(scope) = requested {
+        let allowed = match policy {
+            ScopePolicy::Machine => scope == InstallScope::Machine,
+            ScopePolicy::User => scope == InstallScope::User,
+            ScopePolicy::Both => true,
+        };
+        if !allowed {
+            return Err(Error::InvalidArgs(format!(
+                "/scope={} is not allowed by this package (scope policy: {:?})",
+                scope.as_str(),
+                policy
+            )));
+        }
+        return Ok(scope);
     }
-    let default_dir = default_install_dir(spec, platform);
-    if !candidates.contains(&default_dir) {
-        candidates.push(default_dir);
-    }
-    for dir in candidates {
-        if let Some(state) = InstalledState::load(&dir) {
-            if state.app_id == spec.app.id {
-                return Some(ExistingInstall {
-                    dir,
-                    version: state.version,
-                });
+    match existing.len() {
+        1 => {
+            let scope = existing[0].scope;
+            let allowed = match policy {
+                ScopePolicy::Machine => scope == InstallScope::Machine,
+                ScopePolicy::User => scope == InstallScope::User,
+                ScopePolicy::Both => true,
+            };
+            // A policy change does not migrate the existing install;
+            // the new policy's scope installs alongside it.
+            if allowed {
+                return Ok(scope);
             }
         }
+        n if n > 1 && !interactive => {
+            return Err(Error::InvalidArgs(
+                "both machine and user installs exist; pass /scope=user or /scope=machine".into(),
+            ));
+        }
+        _ => {}
     }
-    None
+    Ok(match policy {
+        ScopePolicy::Machine => InstallScope::Machine,
+        ScopePolicy::User => InstallScope::User,
+        ScopePolicy::Both => spec.app.default_scope.unwrap_or(InstallScope::User),
+    })
+}
+
+/// The configured default install directory for one scope.
+pub fn default_install_dir_for_scope(
+    spec: &InstallerSpec,
+    platform: &dyn Platform,
+    scope: InstallScope,
+) -> PathBuf {
+    let template = match scope {
+        InstallScope::Machine => spec
+            .app
+            .install_dir
+            .clone()
+            .unwrap_or_else(|| format!("{{ProgramFiles}}\\{}", spec.app.name)),
+        InstallScope::User => spec
+            .app
+            .user_install_dir
+            .clone()
+            .unwrap_or_else(|| format!("{{LocalAppData}}\\Programs\\{}", spec.app.name)),
+    };
+    let replaced = template
+        .replace(
+            "{ProgramFiles}",
+            &platform.program_files_dir().to_string_lossy(),
+        )
+        .replace(
+            "{LocalAppData}",
+            &platform.local_app_data_dir().to_string_lossy(),
+        )
+        .replace("{AppData}", &platform.app_data_dir().to_string_lossy());
+    PathBuf::from(replaced.replace('\\', std::path::MAIN_SEPARATOR_STR))
 }
 
 /// The configured default install directory, ignoring any
-/// existing install.
+/// existing install (the package's default scope).
 pub fn default_install_dir(spec: &InstallerSpec, platform: &dyn Platform) -> PathBuf {
-    let template = spec
-        .app
-        .install_dir
-        .clone()
-        .unwrap_or_else(|| format!("{{ProgramFiles}}\\{}", spec.app.name));
-    let program_files = platform.program_files_dir();
-    let replaced = template.replace("{ProgramFiles}", &program_files.to_string_lossy());
-    PathBuf::from(replaced.replace('\\', std::path::MAIN_SEPARATOR_STR))
+    let scope = match spec.app.scope {
+        ScopePolicy::User => InstallScope::User,
+        ScopePolicy::Both => spec.app.default_scope.unwrap_or(InstallScope::User),
+        ScopePolicy::Machine => InstallScope::Machine,
+    };
+    default_install_dir_for_scope(spec, platform, scope)
 }
 
 /// Where an install goes: explicit override first, then the
@@ -104,8 +240,24 @@ pub fn resolve_install_dir(
     platform: &dyn Platform,
     dir_override: Option<&Path>,
 ) -> PathBuf {
+    resolve_install_dir_for_scope(spec, platform, dir_override, None)
+}
+
+pub fn resolve_install_dir_for_scope(
+    spec: &InstallerSpec,
+    platform: &dyn Platform,
+    dir_override: Option<&Path>,
+    scope: Option<InstallScope>,
+) -> PathBuf {
     if let Some(dir) = dir_override {
         return dir.to_path_buf();
+    }
+    let installs = detect_existing_installs(spec, platform);
+    if let Some(scope) = scope {
+        if let Some(existing) = installs.iter().find(|e| e.scope == scope) {
+            return existing.dir.clone();
+        }
+        return default_install_dir_for_scope(spec, platform, scope);
     }
     if let Some(existing) = detect_existing_install(spec, platform) {
         return existing.dir;
@@ -117,6 +269,7 @@ fn selected_components(
     spec: &InstallerSpec,
     requested: &Option<Vec<String>>,
     answers: &std::collections::BTreeMap<String, AnswerValue>,
+    native_arch: &str,
 ) -> Result<HashSet<String>> {
     let known: HashSet<&str> = spec.components.iter().map(|c| c.id.as_str()).collect();
     let mut selected: HashSet<String> = match requested {
@@ -188,7 +341,9 @@ fn selected_components(
             .iter()
             .find(|c| &c.id == id)
             .map(|c| match &c.condition {
-                Some(condition) => condition_matches(condition),
+                Some(condition) => {
+                    condition_matches_on(condition, std::env::consts::OS, native_arch)
+                }
                 None => true,
             })
             .unwrap_or(false)
@@ -213,7 +368,7 @@ impl<'a> Txn<'a> {
         }
     }
 
-    fn step(&mut self) -> Result<()> {
+    pub(crate) fn step(&mut self) -> Result<()> {
         self.steps += 1;
         if self.fail_after_steps == Some(self.steps) {
             return Err(Error::Install(format!(
@@ -283,18 +438,22 @@ impl<'a> Txn<'a> {
 
     fn set_registry(
         &mut self,
+        scope: InstallScope,
         key: &str,
         name: &str,
         value: &str,
         created_keys: &mut Vec<String>,
     ) -> Result<()> {
-        if !created_keys.iter().any(|k| k == key) {
+        let recorded = format!("{}\\{key}", scope.hive());
+        if !created_keys.iter().any(|k| k == &recorded) {
             self.journal.record(Undo::DeleteRegistryKey {
                 key: key.to_string(),
+                hive: scope.hive().to_string(),
             })?;
-            created_keys.push(key.to_string());
+            created_keys.push(recorded);
         }
-        self.platform.set_registry_value(key, name, value)?;
+        self.platform
+            .set_registry_value_scoped(scope, key, name, value)?;
         self.step()
     }
 
@@ -314,11 +473,71 @@ impl<'a> Txn<'a> {
                     }
                     let _ = std::fs::copy(backup, target);
                 }
-                Undo::DeleteRegistryKey { key } => {
-                    let _ = self.platform.delete_registry_key(key);
+                Undo::DeleteRegistryKey { key, hive } => {
+                    let scope = if hive == "HKCU" {
+                        InstallScope::User
+                    } else {
+                        InstallScope::Machine
+                    };
+                    let _ = self.platform.delete_registry_key_scoped(scope, key);
                 }
-                Undo::DeleteRegistryValue { key, name } => {
-                    let _ = self.platform.delete_registry_value(key, name);
+                Undo::DeleteRegistryValue { key, name, hive } => {
+                    let scope = if hive == "HKCU" {
+                        InstallScope::User
+                    } else {
+                        InstallScope::Machine
+                    };
+                    let _ = self.platform.delete_registry_value_scoped(scope, key, name);
+                }
+                Undo::RestoreRegistryValue {
+                    hive,
+                    key,
+                    name,
+                    previous,
+                    expand,
+                } => {
+                    let scope = if hive == "HKCU" {
+                        InstallScope::User
+                    } else {
+                        InstallScope::Machine
+                    };
+                    match previous {
+                        Some(value) => {
+                            let _ = self
+                                .platform
+                                .set_registry_typed_scoped(scope, key, name, value, *expand);
+                        }
+                        None => {
+                            let _ = self.platform.delete_registry_value_scoped(scope, key, name);
+                        }
+                    }
+                }
+                Undo::RestoreEnvironment {
+                    scope,
+                    name,
+                    previous,
+                    expand,
+                } => {
+                    let value = previous.as_ref().map(|v| crate::platform::EnvValue {
+                        value: v.clone(),
+                        expand: *expand,
+                    });
+                    let _ = self.platform.env_set(*scope, name, value.as_ref());
+                }
+                Undo::DeleteService { name } => {
+                    let _ = self.platform.service_delete(name, 30_000);
+                }
+                Undo::RestoreService { snapshot } => {
+                    let _ = self.platform.service_update(snapshot, None);
+                    if snapshot.running {
+                        let _ = self.platform.service_start(&snapshot.name);
+                    }
+                }
+                Undo::DeleteFirewallRule { registered_name } => {
+                    let _ = self.platform.firewall_delete(registered_name);
+                }
+                Undo::RestoreFirewallRule { snapshot } => {
+                    let _ = self.platform.firewall_create(snapshot);
                 }
             }
         }
@@ -375,14 +594,66 @@ pub fn install_with_hooks(
     dependency_checker: &dyn DependencyChecker,
 ) -> Result<InstalledState> {
     let spec = package.manifest.spec.clone();
-    let install_dir = resolve_install_dir(&spec, platform, options.dir_override.as_deref());
+    let existing_installs = detect_existing_installs(&spec, platform);
+    let scope = resolve_scope(
+        &spec,
+        options.scope,
+        &existing_installs,
+        options.interactive,
+    )?;
+    let install_dir = resolve_install_dir_for_scope(
+        &spec,
+        platform,
+        options.dir_override.as_deref(),
+        Some(scope),
+    );
+    // A user-scope install must not target a system directory.
+    if scope == InstallScope::User && !platform.is_admin() {
+        let pf = platform.program_files_dir();
+        if install_dir.starts_with(&pf) {
+            return Err(Error::InvalidArgs(format!(
+                "user-scope install cannot target the system directory {}",
+                install_dir.display()
+            )));
+        }
+    }
+    if scope == InstallScope::User && platform.is_admin() {
+        log(&format!(
+            "warning: user-scope install is running elevated; it will install for {} into {}",
+            crate::audit::actor_name(),
+            install_dir.display()
+        ));
+        options.warn("user-scope install ran elevated".into());
+    }
+    for other in existing_installs.iter().filter(|e| e.scope != scope) {
+        log(&format!(
+            "warning: a {}-scope install of {} {} exists at {}; this {}-scope install is separate and the other copy is kept",
+            other.scope.as_str(),
+            spec.app.name,
+            other.version,
+            other.dir.display(),
+            scope.as_str()
+        ));
+    }
     let answers = spec.resolve_answers(options.answers.as_ref())?;
-    let selected = selected_components(&spec, &options.components, &answers)?;
+    let selected = selected_components(
+        &spec,
+        &options.components,
+        &answers,
+        &platform.native_arch(),
+    )?;
 
-    let existing = InstalledState::load(&install_dir);
+    let existing = InstalledState::load(&install_dir).filter(|state| state.app_id == spec.app.id);
     if let Some(old) = &existing {
-        if old.app_id == spec.app.id
-            && !options.allow_downgrade
+        if old.scope != scope {
+            return Err(Error::InvalidArgs(format!(
+                "{} already contains a {}-scope install; choose another directory or /scope={}",
+                install_dir.display(),
+                old.scope.as_str(),
+                old.scope.as_str()
+            )));
+        }
+        if !options.allow_downgrade
             && compare_versions(&spec.app.version, &old.version) == Some(std::cmp::Ordering::Less)
         {
             return Err(Error::Downgrade {
@@ -404,7 +675,80 @@ pub fn install_with_hooks(
             "app.main_exe is required when associations or protocols are declared".into(),
         ]));
     }
-    ensure_dependencies(&spec.dependencies, dependency_checker, log)?;
+    let _lock = platform
+        .acquire_operation_lock(&spec.app.id, scope)
+        .ok_or_else(|| {
+            Error::Install(format!(
+                "another operation is running for {} ({})",
+                spec.app.id,
+                scope.as_str()
+            ))
+        })?;
+    let language = crate::i18n::select_language(
+        options.language.as_deref(),
+        existing
+            .as_ref()
+            .map(|s| s.language.as_str())
+            .filter(|s| !s.is_empty()),
+        options.system_language.as_deref(),
+        spec.ui.default_language.as_deref(),
+        &spec
+            .ui
+            .languages
+            .iter()
+            .cloned()
+            .chain(spec.strings.keys().cloned())
+            .chain(package.manifest.locales.keys().cloned())
+            .collect::<Vec<_>>(),
+    );
+    let audit_dir = options
+        .audit_dir
+        .clone()
+        .unwrap_or_else(|| platform.audit_dir(scope));
+    let mut audit_ctx = AuditContext::new(
+        &spec.app.id,
+        &spec.app.version,
+        if options.repair { "repair" } else { "install" },
+        scope,
+    );
+    audit_ctx.language = language.clone();
+    audit_ctx.hash_chain = spec.app.audit_hash_chain;
+    audit_ctx.silent = !options.interactive;
+    let audit_event = |event: &str, extra: serde_json::Value| -> Result<()> {
+        match append_audit(&audit_dir, &audit_ctx, event, extra) {
+            Ok(()) => Ok(()),
+            Err(e) if spec.app.audit_required => Err(Error::Install(format!(
+                "audit log is required but cannot be written: {e}"
+            ))),
+            Err(_) => Ok(()),
+        }
+    };
+    audit_event(
+        if options.repair {
+            "repair_started"
+        } else {
+            "install_started"
+        },
+        serde_json::json!({"install_dir": install_dir.to_string_lossy(), "previous_version": existing.as_ref().map(|s| s.version.clone())}),
+    )?;
+
+    let dependency_reboot = ensure_dependencies_scoped(
+        &spec.dependencies,
+        dependency_checker,
+        scope,
+        &platform.native_arch(),
+        log,
+    )
+    .inspect_err(|_| {
+        let _ = audit_event("dependency_missing", serde_json::json!({}));
+    })?;
+    if dependency_reboot {
+        options.set_reboot_required();
+        let _ = audit_event(
+            "dependency_installed",
+            serde_json::json!({"reboot_required": true}),
+        );
+    }
 
     let hook_ctx = HookContext {
         app_id: spec.app.id.clone(),
@@ -434,6 +778,25 @@ pub fn install_with_hooks(
         stage: "prepare".into(),
         message: format!("installing {} {}", spec.app.name, spec.app.version),
     });
+    let previous_integration = existing
+        .as_ref()
+        .map(|s| s.integration.clone())
+        .unwrap_or_default();
+    let integration_ctx = IntegrationContext {
+        spec: &spec,
+        install_dir: &install_dir,
+        scope,
+        selected: &selected,
+        answers: &answers,
+        language: &language,
+        previous_version: existing.as_ref().map(|s| s.version.as_str()).unwrap_or(""),
+        disable_hooks: options.disable_hooks,
+        force_adopt_services: &options.force_adopt_services,
+        service_accounts: &options.service_accounts,
+        service_passwords: &options.service_passwords,
+        audit_dir: Some(audit_dir.clone()),
+        audit: Some(audit_ctx.clone()),
+    };
     let result = install_inner(
         package,
         &spec,
@@ -442,6 +805,9 @@ pub fn install_with_hooks(
         &answers,
         existing.as_ref(),
         options,
+        &integration_ctx,
+        &previous_integration,
+        &language,
         &mut txn,
         log,
         progress,
@@ -461,6 +827,14 @@ pub fn install_with_hooks(
                 spec.app.version,
                 install_dir.display()
             ));
+            let _ = audit_event(
+                if options.repair {
+                    "repair_completed"
+                } else {
+                    "install_completed"
+                },
+                serde_json::json!({"exit_code": 0, "install_dir": install_dir.to_string_lossy(), "previous_version": existing.as_ref().map(|s| s.version.clone())}),
+            );
             // Post-install hook: transaction already committed; an
             // error here is reported but does not roll back.
             hook.post_install(&hook_ctx)?;
@@ -468,15 +842,30 @@ pub fn install_with_hooks(
         }
         Err(e) => {
             log(&format!("install failed, rolling back: {e}"));
+            let _ = audit_event("rollback_started", serde_json::json!({}));
             txn.rollback();
+            let _ = audit_event("rollback_completed", serde_json::json!({}));
             if fresh_install {
                 let _ = std::fs::remove_dir_all(&state_dir);
                 if !install_dir_existed {
                     let _ = std::fs::remove_dir(&install_dir);
                 }
             }
+            let _ = audit_event(
+                if options.repair {
+                    "repair_failed"
+                } else {
+                    "install_failed"
+                },
+                serde_json::json!({"exit_code": e.exit_code() as i32}),
+            );
             Err(match e {
-                Error::Install(_) => e,
+                Error::Install(_)
+                | Error::Hook { .. }
+                | Error::Integration(_)
+                | Error::Downgrade { .. }
+                | Error::Dependency(_)
+                | Error::Payload(_) => e,
                 other => Error::Install(other.to_string()),
             })
         }
@@ -492,11 +881,32 @@ fn install_inner(
     answers: &std::collections::BTreeMap<String, AnswerValue>,
     existing: Option<&InstalledState>,
     options: &InstallOptions,
+    integration_ctx: &IntegrationContext,
+    previous_integration: &crate::journal::IntegrationState,
+    language: &str,
     txn: &mut Txn,
     log: &mut LogCallback,
     progress: &mut ProgressCallback,
 ) -> Result<InstalledState> {
     txn.ensure_dir(install_dir)?;
+    let scope = integration_ctx.scope;
+    let mut registry_records = previous_integration.registry_values.clone();
+    // Configured pre-install/pre-repair hooks (registry actions only;
+    // run hooks are rejected there at pack time).
+    run_config_hooks(
+        integration_ctx,
+        txn.platform,
+        if options.repair {
+            HookPhase::PreRepair
+        } else {
+            HookPhase::PreInstall
+        },
+        Some(txn),
+        &mut registry_records,
+        log,
+    )?;
+    // Stop services before replacing their binaries.
+    let _running_services = stop_services(integration_ctx, txn.platform, previous_integration, log);
 
     // Back up the previous state file so a failed upgrade restores it.
     let state_path = InstalledState::state_dir(install_dir).join("state.json");
@@ -633,12 +1043,19 @@ fn install_inner(
 
     for assoc in &spec.associations {
         let ext_key = format!(r"Software\Classes\{}", assoc.extension);
-        txn.set_registry(&ext_key, "", &assoc.prog_id, &mut registry_keys)?;
+        txn.set_registry(scope, &ext_key, "", &assoc.prog_id, &mut registry_keys)?;
         let prog_key = format!(r"Software\Classes\{}", assoc.prog_id);
-        txn.set_registry(&prog_key, "", &assoc.description, &mut registry_keys)?;
+        txn.set_registry(
+            scope,
+            &prog_key,
+            "",
+            assoc.description.resolve(language),
+            &mut registry_keys,
+        )?;
         if let Some(exe) = &main_exe_path {
             let cmd_key = format!(r"{prog_key}\shell\open\command");
             txn.set_registry(
+                scope,
                 &cmd_key,
                 "",
                 &format!("\"{}\" \"%1\"", exe.display()),
@@ -649,15 +1066,17 @@ fn install_inner(
     for proto in &spec.protocols {
         let key = format!(r"Software\Classes\{}", proto.scheme);
         txn.set_registry(
+            scope,
             &key,
             "",
-            &format!("URL:{} Protocol", proto.description),
+            &format!("URL:{} Protocol", proto.description.resolve(language)),
             &mut registry_keys,
         )?;
-        txn.set_registry(&key, "URL Protocol", "", &mut registry_keys)?;
+        txn.set_registry(scope, &key, "URL Protocol", "", &mut registry_keys)?;
         if let Some(exe) = &main_exe_path {
             let cmd_key = format!(r"{key}\shell\open\command");
             txn.set_registry(
+                scope,
                 &cmd_key,
                 "",
                 &format!("\"{}\" \"%1\"", exe.display()),
@@ -673,6 +1092,16 @@ fn install_inner(
     });
     let mut shortcuts: Vec<PathBuf> = Vec::new();
     for shortcut in &spec.shortcuts {
+        if let Some(component) = &shortcut.component {
+            if !selected.contains(component) {
+                continue;
+            }
+        }
+        if let Some(condition) = &shortcut.condition {
+            if !condition_matches_on(condition, std::env::consts::OS, &txn.platform.native_arch()) {
+                continue;
+            }
+        }
         // Wizard choices: Some(false) skips that location; silent
         // installs pass None and get exactly what the config declares.
         let wanted = match shortcut.location {
@@ -688,8 +1117,9 @@ fn install_inner(
         // The exact path is only known after creation on some platforms, so
         // create first into a temp record then journal the real path before
         // any later step can fail. Shortcut creation itself is idempotent.
-        let path = txn.platform.create_shortcut(
-            &shortcut.name,
+        let path = txn.platform.create_shortcut_scoped(
+            scope,
+            shortcut.name.resolve(language),
             &target,
             shortcut.args.as_deref(),
             shortcut.location,
@@ -711,12 +1141,36 @@ fn install_inner(
             txn.journal.record(Undo::DeleteRegistryValue {
                 key: r"Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
                 name: auto.name.clone(),
+                hive: scope.hive().to_string(),
             })?;
-            txn.platform.set_autostart(&auto.name, &command)?;
+            txn.platform
+                .set_autostart_scoped(scope, &auto.name, &command)?;
             autostart_name = Some(auto.name.clone());
             txn.step()?;
         }
     }
+
+    progress(&Progress {
+        percent: 96,
+        stage: "integration".into(),
+        message: "applying system integration".into(),
+    });
+    let mut integration = apply_integration(integration_ctx, txn, previous_integration, log)?;
+    // Post-install/post-repair hooks run inside the transaction: a
+    // failing initialization rolls the whole install back.
+    run_config_hooks(
+        integration_ctx,
+        txn.platform,
+        if options.repair {
+            HookPhase::PostRepair
+        } else {
+            HookPhase::PostInstall
+        },
+        Some(txn),
+        &mut registry_records,
+        log,
+    )?;
+    integration.registry_values = registry_records;
 
     let uninstaller = install_dir.join("uninstall.exe");
     let info = UninstallInfo {
@@ -729,13 +1183,17 @@ fn install_inner(
         quiet_uninstall_command: format!("\"{}\" /uninstall /silent", uninstaller.display()),
         estimated_size_kb: total_size / 1024,
         display_icon,
+        scope,
+        url: spec.app.url.clone().unwrap_or_default(),
     };
     let uninstall_key = format!(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
         spec.app.id
     );
-    txn.journal
-        .record(Undo::DeleteRegistryKey { key: uninstall_key })?;
+    txn.journal.record(Undo::DeleteRegistryKey {
+        key: uninstall_key,
+        hive: scope.hive().to_string(),
+    })?;
     let key = txn.platform.register_uninstall(&info)?;
     if !registry_keys.contains(&key) {
         registry_keys.push(key);
@@ -755,13 +1213,55 @@ fn install_inner(
         autostart_name,
         components: selected.iter().cloned().collect(),
         answers: answers.clone(),
+        state_schema: 2,
+        scope,
+        arch: if spec.app.arch == crate::config::AppArch::Any {
+            txn.platform.native_arch()
+        } else {
+            spec.app.arch.as_str().to_string()
+        },
+        owner_sid: if scope == InstallScope::User {
+            txn.platform.current_user_sid().unwrap_or_default()
+        } else {
+            String::new()
+        },
+        language: language.to_string(),
+        install_id: existing
+            .map(|s| s.install_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| crate::protocol::random_hex(16)),
+        channel: existing.map(|s| s.channel.clone()).unwrap_or_default(),
+        feed_sequence: existing.map(|s| s.feed_sequence).unwrap_or(0),
+        feed_sha256: existing.map(|s| s.feed_sha256.clone()).unwrap_or_default(),
+        integration,
     };
     state.save()?;
     Ok(state)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UninstallOptions {
+    pub keep_user_data: bool,
+    /// Package spec when available (configured hooks, audit policy).
+    pub spec: Option<InstallerSpec>,
+    pub disable_hooks: bool,
+    pub language: Option<String>,
+    pub audit_dir: Option<PathBuf>,
+    pub reboot_required: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 pub fn uninstall(install_dir: &Path, platform: &dyn Platform, log: &mut LogCallback) -> Result<()> {
     uninstall_with_hooks(install_dir, platform, log, &NoopHook)
+}
+
+pub fn uninstall_with_options(
+    install_dir: &Path,
+    platform: &dyn Platform,
+    options: &UninstallOptions,
+    log: &mut LogCallback,
+    progress: &mut ProgressCallback,
+) -> Result<()> {
+    uninstall_inner(install_dir, platform, log, &NoopHook, progress, options)
 }
 
 /// Like [`uninstall`], with [`InstallHook`] call points around the
@@ -772,7 +1272,14 @@ pub fn uninstall_with_hooks(
     log: &mut LogCallback,
     hook: &dyn InstallHook,
 ) -> Result<()> {
-    uninstall_inner(install_dir, platform, log, hook, &mut |_| {}, false)
+    uninstall_inner(
+        install_dir,
+        platform,
+        log,
+        hook,
+        &mut |_| {},
+        &UninstallOptions::default(),
+    )
 }
 
 /// Uninstall with progress events for the GUI wizard.
@@ -792,7 +1299,10 @@ pub fn uninstall_with_progress(
         log,
         &NoopHook,
         progress,
-        keep_user_data,
+        &UninstallOptions {
+            keep_user_data,
+            ..Default::default()
+        },
     )
 }
 
@@ -802,14 +1312,58 @@ fn uninstall_inner(
     log: &mut LogCallback,
     hook: &dyn InstallHook,
     progress: &mut ProgressCallback,
-    keep_user_data: bool,
+    options: &UninstallOptions,
 ) -> Result<()> {
+    let keep_user_data = options.keep_user_data;
     let state = InstalledState::load(install_dir).ok_or_else(|| {
         Error::InvalidArgs(format!(
             "no DropKit install found at {} (missing .dropkit/state.json)",
             install_dir.display()
         ))
     })?;
+    let scope = state.scope;
+    if scope == InstallScope::User
+        && !state.owner_sid.is_empty()
+        && platform
+            .current_user_sid()
+            .map(|sid| sid != state.owner_sid)
+            .unwrap_or(false)
+    {
+        return Err(Error::InvalidArgs(
+            "this is a user-scope install owned by another user; run the uninstaller as that user"
+                .into(),
+        ));
+    }
+    let _lock = platform
+        .acquire_operation_lock(&state.app_id, scope)
+        .ok_or_else(|| {
+            Error::Install(format!(
+                "another operation is running for {} ({})",
+                state.app_id,
+                scope.as_str()
+            ))
+        })?;
+    let audit_dir = options
+        .audit_dir
+        .clone()
+        .unwrap_or_else(|| platform.audit_dir(scope));
+    let mut audit_ctx = AuditContext::new(&state.app_id, &state.version, "uninstall", scope);
+    audit_ctx.language = if state.language.is_empty() {
+        options.language.clone().unwrap_or_default()
+    } else {
+        state.language.clone()
+    };
+    audit_ctx.hash_chain = options
+        .spec
+        .as_ref()
+        .map(|s| s.app.audit_hash_chain)
+        .unwrap_or(false);
+    let _ = append_audit(
+        &audit_dir,
+        &audit_ctx,
+        "uninstall_started",
+        serde_json::json!({"install_dir": install_dir.to_string_lossy()}),
+    );
     let hook_ctx = HookContext {
         app_id: state.app_id.clone(),
         app_name: state.name.clone(),
@@ -817,6 +1371,37 @@ fn uninstall_inner(
         install_dir: install_dir.to_path_buf(),
     };
     hook.pre_uninstall(&hook_ctx)?;
+    // Configured pre-uninstall hooks (files are still present).
+    let selected: HashSet<String> = state.components.iter().cloned().collect();
+    let empty_accounts = std::collections::BTreeMap::new();
+    let empty_passwords = std::collections::BTreeMap::new();
+    let no_adopt: Vec<String> = Vec::new();
+    let integration_ctx = options.spec.as_ref().map(|spec| IntegrationContext {
+        spec,
+        install_dir,
+        scope,
+        selected: &selected,
+        answers: &state.answers,
+        language: &audit_ctx.language,
+        previous_version: &state.version,
+        disable_hooks: options.disable_hooks,
+        force_adopt_services: &no_adopt,
+        service_accounts: &empty_accounts,
+        service_passwords: &empty_passwords,
+        audit_dir: Some(audit_dir.clone()),
+        audit: Some(audit_ctx.clone()),
+    });
+    if let Some(ctx) = &integration_ctx {
+        let mut records = state.integration.registry_values.clone();
+        run_config_hooks(
+            ctx,
+            platform,
+            HookPhase::PreUninstall,
+            None,
+            &mut records,
+            log,
+        )?;
+    }
     let mut emit = |percent: u8, stage: &str, message: String| {
         progress(&Progress {
             percent,
@@ -835,28 +1420,97 @@ fn uninstall_inner(
         }
     }
     if let Some(name) = &state.autostart_name {
-        if let Err(e) = platform.delete_autostart(name) {
+        if let Err(e) = platform.delete_autostart_scoped(scope, name) {
             failures.push(format!("autostart {name}: {e}"));
         }
     }
-    for key in &state.registry_keys {
-        if let Err(e) = platform.delete_registry_key(key) {
-            failures.push(format!("registry {key}: {e}"));
+    // System integration ledger: env segments, services, firewall
+    // rules and hook registry values recorded at install time.
+    {
+        let mut reboot = false;
+        let fallback_spec;
+        let ctx = match &integration_ctx {
+            Some(ctx) => Some(ctx),
+            None => {
+                fallback_spec = InstallerSpec::from_toml(&format!(
+                    "[app]\nname = \"{}\"\nversion = \"{}\"\nid = \"{}\"\n[[files]]\nsource = \"x\"\n",
+                    state.name.replace('"', ""),
+                    state.version,
+                    state.app_id
+                ))
+                .ok();
+                // Leak-free path: build the context inline below.
+                let _ = fallback_spec;
+                None
+            }
+        };
+        if let Some(ctx) = ctx {
+            if let Err(e) = remove_integration(ctx, platform, &state.integration, log, &mut reboot)
+            {
+                failures.push(format!("system integration: {e}"));
+            }
+        } else if !state.integration.is_empty() {
+            // No package spec (damaged payload): still remove the
+            // recorded integration with a minimal context.
+            if let Ok(spec) = InstallerSpec::from_toml(&format!(
+                "[app]\nname = \"app\"\nversion = \"{}\"\nid = \"{}\"\n[[files]]\nsource = \"x\"\n",
+                state.version, state.app_id
+            )) {
+                let ctx = IntegrationContext {
+                    spec: &spec,
+                    install_dir,
+                    scope,
+                    selected: &selected,
+                    answers: &state.answers,
+                    language: &audit_ctx.language,
+                    previous_version: &state.version,
+                    disable_hooks: true,
+                    force_adopt_services: &no_adopt,
+                    service_accounts: &empty_accounts,
+                    service_passwords: &empty_passwords,
+                    audit_dir: Some(audit_dir.clone()),
+                    audit: Some(audit_ctx.clone()),
+                };
+                if let Err(e) =
+                    remove_integration(&ctx, platform, &state.integration, log, &mut reboot)
+                {
+                    failures.push(format!("system integration: {e}"));
+                }
+            }
+        }
+        if reboot {
+            options
+                .reboot_required
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    if let Err(e) = platform.unregister_uninstall(&state.app_id) {
+    for recorded in &state.registry_keys {
+        // New records carry a hive prefix; old ones are HKLM-relative.
+        let (key_scope, key) = if let Some(rest) = recorded.strip_prefix("HKCU\\") {
+            (InstallScope::User, rest)
+        } else if let Some(rest) = recorded.strip_prefix("HKLM\\") {
+            (InstallScope::Machine, rest)
+        } else {
+            (InstallScope::Machine, recorded.as_str())
+        };
+        if let Err(e) = platform.delete_registry_key_scoped(key_scope, key) {
+            failures.push(format!("registry {recorded}: {e}"));
+        }
+    }
+    if let Err(e) = platform.unregister_uninstall_scoped(&state.app_id, scope) {
         failures.push(format!("uninstall registration: {e}"));
     }
     // Explorer's per-user traces (HKCU FileExts/OpenWith, MuiCache,
     // AppCompat store, FeatureUsage, per-user Run/Uninstall) are not
     // written by DropKit but point at the install dir; remove them
     // too or uninstall scanners report registry leftovers.
-    if let Err(e) = platform.cleanup_user_registry(&crate::platform::UserRegistryCleanup {
+    if let Err(e) = platform.cleanup_user_registry(&UserRegistryCleanup {
         app_id: state.app_id.clone(),
         install_dir: install_dir.to_path_buf(),
         registry_keys: state.registry_keys.clone(),
         autostart_name: state.autostart_name.clone(),
         files: state.files.clone(),
+        scope,
     }) {
         failures.push(format!("user registry cleanup: {e}"));
     }
@@ -929,9 +1583,33 @@ fn uninstall_inner(
     if failures.is_empty() {
         emit(100, "done", "uninstall complete".into());
         log(&format!("uninstalled {} {}", state.name, state.version));
+        if let Some(ctx) = &integration_ctx {
+            let mut records = state.integration.registry_values.clone();
+            // Post-uninstall hook failure never changes the result.
+            let _ = run_config_hooks(
+                ctx,
+                platform,
+                HookPhase::PostUninstall,
+                None,
+                &mut records,
+                log,
+            );
+        }
+        let _ = append_audit(
+            &audit_dir,
+            &audit_ctx,
+            "uninstall_completed",
+            serde_json::json!({"exit_code": 0}),
+        );
         hook.post_uninstall(&hook_ctx)?;
         Ok(())
     } else {
+        let _ = append_audit(
+            &audit_dir,
+            &audit_ctx,
+            "uninstall_failed",
+            serde_json::json!({"exit_code": 5}),
+        );
         Err(Error::Install(format!(
             "uninstall incomplete: {}",
             failures.join("; ")

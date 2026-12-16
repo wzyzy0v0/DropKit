@@ -138,6 +138,7 @@ public sealed class ProtocolClient : IDisposable
                 ["desktop_shortcut"] = options.DesktopShortcut,
                 ["start_menu_shortcut"] = options.StartMenuShortcut,
                 ["answers"] = answers,
+                ["scope"] = options.Scope,
             },
         });
 
@@ -162,6 +163,11 @@ public sealed class ProtocolClient : IDisposable
     public Task SendUpdateAsync()
     {
         return SendJsonAsync(new JsonObject { ["type"] = "update" });
+    }
+
+    public Task SendRepairAsync()
+    {
+        return SendJsonAsync(new JsonObject { ["type"] = "repair" });
     }
 
     public Task SendCancelAsync()

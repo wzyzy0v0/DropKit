@@ -194,6 +194,33 @@
                                   AutomationProperties.AutomationId="AgreeCheckBox" />
                     </Grid>
 
+                    <!-- 安装范围（scope=both 时）：仅当前用户 / 所有用户。 -->
+                    <Grid x:Name="ScopePage" Padding="{StaticResource PagePadding}"
+                          Visibility="Collapsed">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock x:Name="ScopeTitle" Grid.Row="0"
+                                   Style="{StaticResource PageTitleTextStyle}" />
+                        <StackPanel Grid.Row="1" Margin="0,16,0,0" Spacing="16">
+                            <StackPanel Spacing="4">
+                                <RadioButton x:Name="ScopeUserRadio" GroupName="InstallScope"
+                                             AutomationProperties.AutomationId="ScopeUserRadio" />
+                                <TextBlock x:Name="ScopeUserBody" Margin="32,0,0,0" FontSize="12.5"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <StackPanel Spacing="4">
+                                <RadioButton x:Name="ScopeMachineRadio" GroupName="InstallScope"
+                                             AutomationProperties.AutomationId="ScopeMachineRadio" />
+                                <TextBlock x:Name="ScopeMachineBody" Margin="32,0,0,0" FontSize="12.5"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
+
                     <!-- 组件：扁平列表行（代码生成，分隔线分行），底部已选占用汇总。 -->
                     <Grid x:Name="ComponentsPage" Padding="{StaticResource PagePadding}"
                           Visibility="Collapsed">
@@ -424,6 +451,9 @@
                     <Button x:Name="UpdateButton" Visibility="Collapsed"
                             Style="{StaticResource WizardPrimaryButtonStyle}"
                             AutomationProperties.AutomationId="UpdateButton" />
+                    <Button x:Name="RepairButton" Visibility="Collapsed"
+                            Style="{StaticResource WizardPrimaryButtonStyle}"
+                            AutomationProperties.AutomationId="RepairButton" />
                     <Button x:Name="FinishButton" Visibility="Collapsed"
                             Style="{StaticResource WizardPrimaryButtonStyle}"
                             AutomationProperties.AutomationId="FinishButton" />

@@ -98,6 +98,10 @@ const IDC_CUSTOM_BODY: i32 = 1077;
 const IDC_CUSTOM_TEXT: i32 = 1078;
 const IDC_AGREE: i32 = 1079;
 const IDC_UPDATE_NOTES: i32 = 1080;
+const IDC_SCOPE_USER: i32 = 1081;
+const IDC_SCOPE_MACHINE: i32 = 1082;
+const IDC_SCOPE_USER_BODY: i32 = 1083;
+const IDC_SCOPE_MACHINE_BODY: i32 = 1084;
 /// Custom-page option rows: IDC_CUSTOM_OPTION_BASE + index
 /// (descriptions at IDC_CUSTOM_DESC_BASE + index).
 pub const IDC_CUSTOM_OPTION_BASE: i32 = 1300;
@@ -159,6 +163,7 @@ const GLYPH_CLOSE: &str = "\u{E711}";
 enum Page {
     Welcome,
     License,
+    Scope,
     Components,
     /// Custom pages (`[[ui.pages]]`), one container reused per
     /// page; `State::custom_index` says which.
@@ -172,7 +177,7 @@ impl Page {
     fn step_index(self) -> usize {
         match self {
             Page::Welcome => 0,
-            Page::License => 1,
+            Page::License | Page::Scope => 1,
             Page::Components | Page::Custom => 2,
             Page::Directory => 3,
             Page::Installing => 4,
@@ -213,6 +218,14 @@ pub struct WizardData {
     /// Update offer (update mode only).
     pub update: Option<InitUpdate>,
     pub mode: WizardMode,
+    /// Package scope policy: machine/user/both.
+    pub scope_policy: String,
+    pub default_scope: String,
+    pub machine_dir: String,
+    pub user_dir: String,
+    /// Passive: progress only, auto-start, close when done.
+    pub passive: bool,
+    pub rtl: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +233,7 @@ pub enum WizardMode {
     Install,
     Uninstall,
     Update,
+    Repair,
 }
 
 /// What the user confirmed in the wizard; the coordinator turns it
@@ -228,6 +242,7 @@ pub enum WizardRequest {
     Install(InstallRequest),
     Uninstall { keep_user_data: bool },
     Update,
+    Repair,
 }
 
 type InstallFn = Box<dyn FnOnce(WizardRequest, Sender<Outbound>) + Send>;
@@ -652,6 +667,28 @@ impl State {
         self.data.mode == WizardMode::Update
     }
 
+    fn is_repair(&self) -> bool {
+        self.data.mode == WizardMode::Repair
+    }
+
+    fn has_scope_page(&self) -> bool {
+        self.data.mode == WizardMode::Install && self.data.scope_policy == "both"
+    }
+
+    fn chosen_scope(&self) -> String {
+        if self.has_scope_page() {
+            if is_checked(self.control(IDC_SCOPE_MACHINE)) {
+                "machine".to_string()
+            } else {
+                "user".to_string()
+            }
+        } else if !self.data.default_scope.is_empty() {
+            self.data.default_scope.clone()
+        } else {
+            self.data.scope_policy.clone()
+        }
+    }
+
     fn update_up_to_date(&self) -> bool {
         self.data
             .update
@@ -677,6 +714,13 @@ impl State {
     }
 
     fn step_names(&self) -> Vec<&'static str> {
+        if self.is_repair() {
+            return if self.zh() {
+                vec!["确认", "修复", "完成"]
+            } else {
+                vec!["Confirm", "Repair", "Finish"]
+            };
+        }
         if self.is_update() {
             return if self.zh() {
                 vec!["确认", "更新", "完成"]
@@ -700,7 +744,7 @@ impl State {
     }
 
     fn step_count(&self) -> i32 {
-        if self.is_uninstall() || self.is_update() {
+        if self.is_uninstall() || self.is_update() || self.is_repair() {
             3
         } else {
             6
@@ -714,7 +758,7 @@ impl State {
     /// Current step for the indicator; a successful finish marks
     /// every step complete.
     fn current_step(&self) -> usize {
-        if self.is_uninstall() || self.is_update() {
+        if self.is_uninstall() || self.is_update() || self.is_repair() {
             match self.page {
                 Page::Welcome => 0,
                 Page::Installing => 1,
@@ -810,11 +854,14 @@ impl State {
 
         let uninstall = self.is_uninstall();
         let update = self.is_update();
+        let repair = self.is_repair();
         let title = match page {
             Page::Welcome if uninstall => self.fill(&self.s("uninstall_title"), ""),
+            Page::Welcome if repair => self.fill(&self.s("repair_title"), ""),
             Page::Welcome if update => self.fill_all(&self.s("update_title"), ""),
             Page::Welcome => self.fill(&self.s("welcome_title"), ""),
             Page::License => self.s("license_title"),
+            Page::Scope => self.s("scope_title"),
             Page::Components => self.s("components_title"),
             Page::Custom => self
                 .data
@@ -830,11 +877,14 @@ impl State {
                 .unwrap_or_default(),
             Page::Directory => self.s("dir_title"),
             Page::Installing if uninstall => self.s("uninstalling_title"),
+            Page::Installing if repair => self.s("repairing_title"),
             Page::Installing if update => self.s("updating_title"),
             Page::Installing => self.s("installing_title"),
             Page::Done => {
                 if self.done_success && uninstall {
                     self.s("uninstall_done_title")
+                } else if self.done_success && repair {
+                    self.s("repair_done_title")
                 } else if self.done_success && update {
                     self.s("update_done_title")
                 } else if self.done_success {
@@ -887,6 +937,11 @@ impl State {
                     _ => SW_SHOW,
                 },
             );
+            if self.data.passive {
+                let _ = ShowWindow(back, SW_HIDE);
+                let _ = ShowWindow(cancel, SW_HIDE);
+                let _ = ShowWindow(next, SW_HIDE);
+            }
             let _ = EnableWindow(
                 next,
                 page != Page::Installing
@@ -900,6 +955,7 @@ impl State {
             next,
             &match page {
                 Page::Welcome if uninstall => self.s("uninstall"),
+                Page::Welcome if repair => self.s("repair"),
                 Page::Welcome if update && self.update_up_to_date() => self.s("finish"),
                 Page::Welcome if update => self.s("update"),
                 Page::Directory => self.s("install"),
@@ -971,17 +1027,42 @@ impl State {
                 }
                 self.start_work(WizardRequest::Update);
             }
+            Page::Welcome if self.is_repair() => {
+                self.start_work(WizardRequest::Repair);
+            }
             Page::Welcome => {
                 if self.has_license() {
                     self.show_page(Page::License);
+                } else if self.has_scope_page() {
+                    self.show_page(Page::Scope);
                 } else {
                     self.show_page(Page::Components);
                 }
             }
             Page::License => {
                 if is_checked(self.control(IDC_AGREE)) {
-                    self.show_page(Page::Components);
+                    if self.has_scope_page() {
+                        self.show_page(Page::Scope);
+                    } else {
+                        self.show_page(Page::Components);
+                    }
                 }
+            }
+            Page::Scope => {
+                // Directory follows the scope unless hand-edited.
+                let dir_edit = self.control(IDC_DIR_EDIT);
+                let current = text_of(dir_edit);
+                let (from, to) = if self.chosen_scope() == "user" {
+                    (&self.data.machine_dir, &self.data.user_dir)
+                } else {
+                    (&self.data.user_dir, &self.data.machine_dir)
+                };
+                if current == *from || current == self.data.default_dir {
+                    if !to.is_empty() {
+                        set_text(dir_edit, to);
+                    }
+                }
+                self.show_page(Page::Components);
             }
             Page::Components => {
                 if self.data.custom_pages.is_empty() {
@@ -1012,8 +1093,17 @@ impl State {
     fn prev_page(&mut self) {
         match self.page {
             Page::License => self.show_page(Page::Welcome),
-            Page::Components => {
+            Page::Scope => {
                 if self.has_license() {
+                    self.show_page(Page::License);
+                } else {
+                    self.show_page(Page::Welcome);
+                }
+            }
+            Page::Components => {
+                if self.has_scope_page() {
+                    self.show_page(Page::Scope);
+                } else if self.has_license() {
                     self.show_page(Page::License);
                 } else {
                     self.show_page(Page::Welcome);
@@ -1288,6 +1378,7 @@ impl State {
                 && is_checked(self.control(IDC_START_MENU_SHORTCUT)),
             allow_downgrade: false, // coordinator fills this in
             answers: self.answers.clone(),
+            scope: self.chosen_scope(),
         };
         self.start_work(WizardRequest::Install(request));
     }
@@ -1353,6 +1444,8 @@ impl State {
                         }
                         let key = if self.is_uninstall() {
                             "uninstall_done_body"
+                        } else if self.is_repair() {
+                            "done_body"
                         } else if self.is_update() {
                             "update_done_body"
                         } else {
@@ -1475,6 +1568,11 @@ impl State {
     fn finish_installing(&mut self) {
         unsafe {
             let _ = KillTimer(self.main, TIMER_ID);
+        }
+        if self.data.passive {
+            // No finish page in passive mode.
+            self.close();
+            return;
         }
         self.show_page(Page::Done);
     }
@@ -1709,7 +1807,10 @@ fn create_controls(state: &mut State) {
     // for the keep-user-data checkbox under them.
     let uninstall = state.is_uninstall();
     let update = state.is_update();
-    let mut welcome = if update {
+    let repair = state.is_repair();
+    let mut welcome = if repair {
+        state.fill(&state.s("repair_body"), "")
+    } else if update {
         if state.update_up_to_date() {
             if state.zh() {
                 format!("已是最新版本 {}。", state.data.version)
@@ -1744,7 +1845,18 @@ fn create_controls(state: &mut State) {
             "\nClose the running app before updating."
         });
     }
-    if !update && !uninstall && !state.data.existing_version.is_empty() {
+    if update
+        && state
+            .data
+            .update
+            .as_ref()
+            .map(|u| u.mandatory)
+            .unwrap_or(false)
+    {
+        welcome.push('\n');
+        welcome.push_str(&state.s("mandatory_update_body"));
+    }
+    if !update && !uninstall && !repair && !state.data.existing_version.is_empty() {
         welcome.push('\n');
         welcome.push_str(&state.fill_all(&state.s("existing_version"), ""));
     }
@@ -1821,7 +1933,7 @@ fn create_controls(state: &mut State) {
             state.data.default_dir.clone(),
         ]
     };
-    let (row_start, row_step) = if uninstall || update {
+    let (row_start, row_step) = if uninstall || update || repair {
         (52, 30)
     } else {
         (52, 36)
@@ -1936,6 +2048,72 @@ fn create_controls(state: &mut State) {
         22,
         IDC_AGREE,
     );
+
+    // Scope page (both-policy packages): two radio choices with
+    // plain-language consequences; directory follows the choice.
+    if state.has_scope_page() {
+        let user_label = state.s("scope_user");
+        let user_body = state.s("scope_user_body");
+        let machine_label = state.s("scope_machine");
+        let machine_body = state.s("scope_machine_body");
+        let user_radio = create_control(
+            state,
+            Some(Page::Scope),
+            "BUTTON",
+            &user_label,
+            WINDOW_STYLE((0x0009) as u32) | WS_TABSTOP | WS_GROUP,
+            FontKind::Body,
+            INNER_X,
+            CONTENT_TOP,
+            INNER_W,
+            24,
+            IDC_SCOPE_USER,
+        );
+        create_control(
+            state,
+            Some(Page::Scope),
+            "STATIC",
+            &user_body,
+            WINDOW_STYLE(0),
+            FontKind::Small,
+            INNER_X + 24,
+            CONTENT_TOP + 26,
+            INNER_W - 24,
+            20,
+            IDC_SCOPE_USER_BODY,
+        );
+        let machine_radio = create_control(
+            state,
+            Some(Page::Scope),
+            "BUTTON",
+            &machine_label,
+            WINDOW_STYLE((0x0009) as u32) | WS_TABSTOP,
+            FontKind::Body,
+            INNER_X,
+            CONTENT_TOP + 64,
+            INNER_W,
+            24,
+            IDC_SCOPE_MACHINE,
+        );
+        create_control(
+            state,
+            Some(Page::Scope),
+            "STATIC",
+            &machine_body,
+            WINDOW_STYLE(0),
+            FontKind::Small,
+            INNER_X + 24,
+            CONTENT_TOP + 90,
+            INNER_W - 24,
+            20,
+            IDC_SCOPE_MACHINE_BODY,
+        );
+        if state.data.default_scope == "machine" {
+            set_checked(machine_radio, true);
+        } else {
+            set_checked(user_radio, true);
+        }
+    }
 
     // Components: one column for up to three, two columns beyond
     // that, so ten components plus the shortcut block still fit the
@@ -3231,7 +3409,11 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            if state.data.rtl {
+                WINDOW_EX_STYLE(0x0040_0000) // WS_EX_LAYOUTRTL
+            } else {
+                WINDOW_EX_STYLE(0)
+            },
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             style,
@@ -3270,6 +3452,32 @@ pub fn run_wizard(data: WizardData, install_fn: InstallFn) -> i32 {
             );
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if state.data.passive {
+            // Progress only: start immediately with defaults.
+            let request = match state.data.mode {
+                WizardMode::Uninstall => WizardRequest::Uninstall {
+                    keep_user_data: false,
+                },
+                WizardMode::Update => WizardRequest::Update,
+                WizardMode::Repair => WizardRequest::Repair,
+                WizardMode::Install => WizardRequest::Install(InstallRequest {
+                    dir: state.data.default_dir.clone(),
+                    components: state
+                        .data
+                        .components
+                        .iter()
+                        .filter(|c| c.required || c.default)
+                        .map(|c| c.id.clone())
+                        .collect(),
+                    desktop_shortcut: state.data.has_desktop_shortcut,
+                    start_menu_shortcut: state.data.has_start_menu_shortcut,
+                    allow_downgrade: false,
+                    answers: state.answers.clone(),
+                    scope: state.chosen_scope(),
+                }),
+            };
+            state.start_work(request);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

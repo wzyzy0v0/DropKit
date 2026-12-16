@@ -10,6 +10,8 @@ description = "DropKit packaging CLI: init / validate / build / inspect"
 engine = { path = "../engine" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+# OS CSPRNG for update-key generation (MIT/Apache-2.0), pack only.
+getrandom = "0.2"
 
 [[bin]]
 name = "dropkit"

@@ -129,14 +129,25 @@ pub fn split_args(text: &str) -> Vec<String> {
 /// Download (hash-verified) and silently run a dependency
 /// installer. Exit code 0 or 3010 (restart required) counts as
 /// success; anything else is a dependency error.
-pub fn install_dependency(dependency: &Dependency, log: &mut LogCallback) -> Result<()> {
-    let url = dependency.url.as_deref().ok_or_else(|| {
+pub fn install_dependency(dependency: &Dependency, log: &mut LogCallback) -> Result<bool> {
+    install_dependency_for_arch(dependency, "x64", log)
+}
+
+/// Like [`install_dependency`], selecting the architecture variant.
+/// Returns true when the dependency installer asked for a restart.
+pub fn install_dependency_for_arch(
+    dependency: &Dependency,
+    arch: &str,
+    log: &mut LogCallback,
+) -> Result<bool> {
+    let (url, expected_sha, silent_args) = dependency.source_for_arch(arch);
+    let url = url.ok_or_else(|| {
         Error::Dependency(format!(
             "'{}' has no download url configured",
             dependency.name
         ))
     })?;
-    let expected = dependency.sha256.as_deref().ok_or_else(|| {
+    let expected = expected_sha.ok_or_else(|| {
         Error::Dependency(format!(
             "'{}' has no sha256 configured; refusing to run an unverified installer",
             dependency.name
@@ -154,7 +165,7 @@ pub fn install_dependency(dependency: &Dependency, log: &mut LogCallback) -> Res
         "downloading dependency '{}' from {url}",
         dependency.name
     ));
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         crate::fetch::fetch_to_file(url, &installer).map_err(|e| {
             Error::Dependency(format!("downloading '{}' failed: {e}", dependency.name))
         })?;
@@ -170,7 +181,7 @@ pub fn install_dependency(dependency: &Dependency, log: &mut LogCallback) -> Res
             "installing dependency '{}' ({file_name}, sha256 verified)",
             dependency.name
         ));
-        let args = split_args(dependency.silent_args.as_deref().unwrap_or(""));
+        let args = split_args(silent_args.unwrap_or(""));
         let lower = file_name.to_ascii_lowercase();
         let mut command = if lower.ends_with(".msi") {
             let mut cmd = std::process::Command::new("msiexec.exe");
@@ -201,7 +212,8 @@ pub fn install_dependency(dependency: &Dependency, log: &mut LogCallback) -> Res
             ))
         })?;
         match status.code() {
-            Some(0) | Some(3010) => Ok(()),
+            Some(0) => Ok(false),
+            Some(3010) => Ok(true),
             other => Err(Error::Dependency(format!(
                 "'{}' installer exited with {}",
                 dependency.name,
@@ -222,7 +234,28 @@ pub fn ensure_dependencies(
     dependencies: &[Dependency],
     checker: &dyn DependencyChecker,
     log: &mut LogCallback,
-) -> Result<()> {
+) -> Result<bool> {
+    ensure_dependencies_scoped(
+        dependencies,
+        checker,
+        crate::config::InstallScope::Machine,
+        "x64",
+        log,
+    )
+}
+
+/// Scope/arch-aware dependency handling. Returns true when a
+/// dependency installer reported restart-required (3010). In a
+/// user-scope install, a missing `requires_admin` dependency with
+/// action=install is reported (exit 7), never run unelevated.
+pub fn ensure_dependencies_scoped(
+    dependencies: &[Dependency],
+    checker: &dyn DependencyChecker,
+    scope: crate::config::InstallScope,
+    arch: &str,
+    log: &mut LogCallback,
+) -> Result<bool> {
+    let mut reboot_required = false;
     for dep in dependencies {
         match checker.check(dep) {
             DependencyStatus::Satisfied => {
@@ -251,11 +284,20 @@ pub fn ensure_dependencies(
                         )));
                     }
                     DependencyAction::Install => {
+                        if scope == crate::config::InstallScope::User && dep.requires_admin {
+                            return Err(Error::Dependency(format!(
+                                "'{}' is not satisfied ({reason}) and needs administrator rights to install; install it separately or use a machine-scope install",
+                                dep.name
+                            )));
+                        }
                         log(&format!(
                             "dependency '{}' is not satisfied ({reason}); installing it",
                             dep.name
                         ));
-                        install_dependency(dep, log)?;
+                        if install_dependency_for_arch(dep, arch, log)? {
+                            reboot_required = true;
+                            log(&format!("dependency '{}' requires a restart", dep.name));
+                        }
                         match checker.check(dep) {
                             DependencyStatus::Satisfied => {
                                 log(&format!("dependency '{}' satisfied", dep.name));
@@ -278,7 +320,7 @@ pub fn ensure_dependencies(
             }
         }
     }
-    Ok(())
+    Ok(reboot_required)
 }
 
 #[cfg(test)]

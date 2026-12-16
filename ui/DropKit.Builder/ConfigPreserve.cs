@@ -9,7 +9,8 @@ namespace DropKit.Builder;
 /// <summary>
 /// 图形打包器重新保存配置时保留未建模内容：打开已有 TOML 后再保存，
 /// 界面没有对应字段的段落（如 [[ui.pages]] 自定义页、[extensions]、
-/// [strings.*]、[signing]、自定义 [[components]] / [[dependencies]]）
+/// [strings.*]、[signing]、[[environment]] / [[services]] /
+/// [[firewall_rules]] / [[hooks]]、[winget]、自定义 [[components]] / [[dependencies]]）
 /// 逐字保留，不因往返保存丢失。界面已建模段落里未建模的键（如
 /// [ui] min_progress_ms、[update] enabled、[[files]] 的额外键）
 /// 合并回生成的对应段落。用户在界面里删掉的文件/取消勾选的
@@ -33,9 +34,10 @@ public static class ConfigPreserve
         {
             "name", "version", "publisher", "id", "install_dir",
             "main_exe", "icon", "installer_icon", "uninstaller_icon",
+            "scope", "default_scope", "arch",
         },
         ["[ui]"] = new[] { "mode", "license" },
-        ["[update]"] = new[] { "feed_url", "channel" },
+        ["[update]"] = new[] { "feed_url", "channel", "public_key", "require_signature" },
         ["[autostart]"] = new[] { "enabled", "name", "target" },
     };
 

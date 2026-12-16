@@ -7,30 +7,37 @@
 //!   [`install`] / [`uninstall`] directly from your own stub binary.
 
 pub mod args;
+pub mod audit;
 pub mod cleanup;
 pub mod config;
 pub mod dependencies;
 pub mod error;
+pub mod feed_signing;
 pub mod fetch;
 pub mod hooks;
+pub mod i18n;
 pub mod icon;
 pub mod install;
+pub mod integration;
 pub mod journal;
 pub mod package;
 pub mod pe_icon;
 pub mod platform;
 pub mod protocol;
+pub mod repair;
 pub mod signing;
+pub mod timeutil;
 pub mod update;
 #[cfg(windows)]
 pub mod windows;
+pub mod winget;
 
-pub use args::{parse_args, InstallerArgs, HELP};
+pub use args::{load_answers_file, parse_args, InstallerArgs, HELP};
 pub use cleanup::run_cleanup;
 pub use config::{
-    default_min_progress_ms, AnswerValue, CustomPageDef, CustomPageKind, CustomPageOption,
-    Dependency, DependencyAction, DependencyKind, InstallerSpec, SigningConfig, UiConfig, UiMode,
-    UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
+    default_min_progress_ms, AnswerValue, AppArch, CustomPageDef, CustomPageKind, CustomPageOption,
+    Dependency, DependencyAction, DependencyKind, InstallScope, InstallerSpec, LocalizedText,
+    ScopePolicy, SigningConfig, UiConfig, UiMode, UpdateConfig, DEFAULT_MIN_PROGRESS_MS,
 };
 pub use dependencies::{
     ensure_dependencies, DependencyChecker, DependencyStatus, SystemDependencyChecker,
@@ -39,21 +46,26 @@ pub use dependencies::{
 pub use error::{Error, ExitCode, Result};
 pub use hooks::{HookContext, InstallHook, LogCallback, NoopHook, ProgressCallback};
 pub use install::{
-    default_install_dir, detect_existing_install, install, install_with_hooks,
-    install_with_progress, resolve_install_dir, uninstall, uninstall_with_hooks,
-    uninstall_with_progress, ExistingInstall, InstallOptions, Progress,
+    default_install_dir, default_install_dir_for_scope, detect_existing_install,
+    detect_existing_installs, install, install_with_hooks, install_with_progress,
+    resolve_install_dir, resolve_install_dir_for_scope, resolve_scope, uninstall,
+    uninstall_with_hooks, uninstall_with_options, uninstall_with_progress, ExistingInstall,
+    InstallOptions, Progress, UninstallOptions,
 };
 pub use journal::InstalledState;
 pub use package::{
     build_package, build_package_with_frontend, collect_files, collect_frontend_files,
-    read_app_icon, read_license_text, FrontendSource, Manifest, ManifestFrontend, ManifestIcon,
-    Package,
+    pe_machine_arch, read_app_icon, read_license_text, read_license_texts, read_locales,
+    FrontendSource, Manifest, ManifestFrontend, ManifestIcon, Package,
 };
 pub use pe_icon::{parse_ico, replace_pe_icon};
 pub use platform::{default_platform, Platform, UninstallInfo};
+pub use repair::{locate_install, repair_install, verify_install, RepairOutcome};
 pub use signing::{authenticode_table, NoopSigner, Signer, SigntoolSigner};
 pub use update::{
-    apply_update, apply_update_with_progress, check_update, check_update_with_timeout,
-    feed_for_release, feed_for_release_with_data, main_process_running, FeedChunk, FeedFile,
-    FeedRelease, UpdateCheck, UpdateFeed, UpdateOutcome, UPDATE_CHUNK_SIZE,
+    apply_update, apply_update_options, apply_update_with_progress, check_update,
+    check_update_options, check_update_with_timeout, feed_for_release, feed_for_release_with_data,
+    main_process_running, release_is_mandatory, rollout_bucket, select_release, select_release_for,
+    FeedChunk, FeedFile, FeedRelease, FeedSignature, SelectOptions, UpdateCheck, UpdateFeed,
+    UpdateOptions, UpdateOutcome, UPDATE_CHUNK_SIZE,
 };
