@@ -785,43 +785,42 @@ pub fn install_with_hooks(
     dependency_checker: &dyn DependencyChecker,
 ) -> Result<InstalledState> {
     let spec = package.manifest.spec.clone();
-    // Interruption recovery first: a leftover journal in any
-    // candidate directory (explicit target, registered locations,
-    // scope defaults) is replayed before existing-install detection
-    // reads state that may belong to an uncommitted transaction.
-    {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = &options.dir_override {
-            candidates.push(dir.clone());
-        }
-        for scope in [InstallScope::Machine, InstallScope::User] {
-            if let Some(dir) = platform.registered_install_location_scoped(&spec.app.id, scope) {
-                if !candidates.contains(&dir) {
-                    candidates.push(dir);
-                }
-            }
-            let default_dir = default_install_dir_for_scope(&spec, platform, scope);
-            if !candidates.contains(&default_dir) {
-                candidates.push(default_dir);
-            }
-        }
-        for dir in candidates {
-            recover_pending(&dir, platform, log)?;
-        }
+    // Interruption recovery: replay a leftover journal in the
+    // directory this operation will touch — never in other installs
+    // of the same app. With an explicit target that is known up
+    // front; otherwise resolve scope/dir first, recover there, and
+    // re-resolve once if recovery removed a fresh install (the
+    // scope/dir derived from its uncommitted state no longer apply).
+    if let Some(dir) = &options.dir_override {
+        recover_pending(dir, platform, log)?;
     }
-    let existing_installs = detect_existing_installs(&spec, platform);
-    let scope = resolve_scope(
+    let mut existing_installs = detect_existing_installs(&spec, platform);
+    let mut scope = resolve_scope(
         &spec,
         options.scope,
         &existing_installs,
         options.interactive,
     )?;
-    let install_dir = resolve_install_dir_for_scope(
+    let mut install_dir = resolve_install_dir_for_scope(
         &spec,
         platform,
         options.dir_override.as_deref(),
         Some(scope),
     );
+    if options.dir_override.is_none() {
+        if let Some(report) = recover_pending(&install_dir, platform, log)? {
+            if report.restored_version.is_none() {
+                existing_installs = detect_existing_installs(&spec, platform);
+                scope = resolve_scope(
+                    &spec,
+                    options.scope,
+                    &existing_installs,
+                    options.interactive,
+                )?;
+                install_dir = resolve_install_dir_for_scope(&spec, platform, None, Some(scope));
+            }
+        }
+    }
     // A user-scope install must not target a system directory.
     if scope == InstallScope::User && !platform.is_admin() {
         let pf = platform.program_files_dir();
