@@ -787,6 +787,42 @@ jobs:
               if (-not $el) { Start-Sleep -Milliseconds 500 }
             }
             if (-not $el) { throw "打包器界面 60 秒内未出现生成按钮" }
+            # 预选与浏览按钮：逐个确认存在，套用「带开机自启」模板后自启应勾上
+            function Find-ById([string]$Id) {
+              $c = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
+              return [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+                [System.Windows.Automation.TreeScope]::Descendants, $c)
+            }
+            foreach ($id in @("TemplateBox", "InstallDirPresetBox", "LicensePresetBox",
+                              "ComponentPresetBox", "FeedPresetBox", "ChannelBox",
+                              "MainExeBrowseButton", "IconBrowseButton",
+                              "LicenseBrowseButton", "OutputBrowseButton",
+                              "DepWarCheck", "DepDotnetCheck", "DepWebView2Check",
+                              "DepVcCheck", "FeedUrlBox", "OutputBox")) {
+              if (-not (Find-ById $id)) { throw "打包器缺少控件 $id" }
+            }
+            Write-Host "打包器预选与浏览按钮齐全"
+            $template = Find-ById "TemplateBox"
+            $expand = $template.GetCurrentPattern(
+              [System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+            $expand.Expand()
+            Start-Sleep -Milliseconds 800
+            $itemCond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::NameProperty, "带开机自启")
+            $item = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst(
+              [System.Windows.Automation.TreeScope]::Descendants, $itemCond)
+            if (-not $item) { throw "模板下拉里找不到「带开机自启」" }
+            $item.GetCurrentPattern(
+              [System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            Start-Sleep -Milliseconds 800
+            $autostart = Find-ById "AutostartCheck"
+            $toggle = $autostart.GetCurrentPattern(
+              [System.Windows.Automation.TogglePattern]::Pattern)
+            if ($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+              throw "套用带开机自启模板后自启未勾选"
+            }
+            Write-Host "模板预选套用 OK：带开机自启已勾选"
             Start-Sleep -Seconds 2
             $winCond = New-Object System.Windows.Automation.PropertyCondition(
               [System.Windows.Automation.AutomationElement]::ControlTypeProperty,

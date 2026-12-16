@@ -201,6 +201,180 @@ public sealed partial class MainWindow : Window
             }
         };
         BuildButton.Click += async (_, _) => await BuildAsync(null);
+        WirePresetsAndBrowse();
+    }
+
+    private async Task<string?> PickFileAsync(params string[] extensions)
+    {
+        var picker = new FileOpenPicker();
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        foreach (var ext in extensions)
+        {
+            picker.FileTypeFilter.Add(ext);
+        }
+        var file = await picker.PickSingleFileAsync();
+        return file?.Path;
+    }
+
+    private void WirePresetsAndBrowse()
+    {
+        TemplateBox.SelectionChanged += (_, _) => ApplyTemplate(TemplateBox.SelectedIndex);
+        InstallDirPresetBox.SelectionChanged += (_, _) => ApplyInstallDirPreset();
+        LicensePresetBox.SelectionChanged += async (_, _) =>
+        {
+            if (LicensePresetBox.SelectedIndex == 1)
+            {
+                var dir = Path.Combine(Path.GetTempPath(), "DropKitBuilder");
+                Directory.CreateDirectory(dir);
+                var path = Path.Combine(dir, "license.txt");
+                var holder = string.IsNullOrWhiteSpace(PublisherBox.Text)
+                    ? AppNameBox.Text.Trim() : PublisherBox.Text.Trim();
+                await File.WriteAllTextAsync(path, MitLicenseText(holder));
+                LicenseBox.Text = path;
+                StatusText.Text = "已生成 MIT 许可文本。";
+            }
+            else if (LicensePresetBox.SelectedIndex == 0)
+            {
+                LicenseBox.Text = "";
+            }
+            else
+            {
+                var path = await PickFileAsync(".txt", ".md", "*");
+                if (path is not null) LicenseBox.Text = path;
+            }
+        };
+        ComponentPresetBox.SelectionChanged += (_, _) => ApplyComponentPreset();
+        FeedPresetBox.SelectionChanged += (_, _) =>
+        {
+            FeedUrlBox.Text = FeedPresetBox.SelectedIndex switch
+            {
+                1 => "https://github.com/owner/repo/releases/latest/download/feed.json",
+                2 => FeedUrlBox.Text,
+                _ => "",
+            };
+        };
+        MainExeBrowseButton.Click += async (_, _) =>
+        {
+            var path = await PickFileAsync(".exe", "*");
+            if (path is null) return;
+            if (!_files.Any(f => f.Source.Equals(path, StringComparison.OrdinalIgnoreCase)))
+            {
+                AddPath(path);
+            }
+            MainExeBox.Text = Path.GetFileName(path);
+            RefreshPreview();
+        };
+        IconBrowseButton.Click += async (_, _) =>
+        {
+            var path = await PickFileAsync(".ico", ".png");
+            if (path is not null)
+            {
+                IconBox.Text = path;
+                RefreshPreview();
+            }
+        };
+        LicenseBrowseButton.Click += async (_, _) =>
+        {
+            var path = await PickFileAsync(".txt", ".md", "*");
+            if (path is not null)
+            {
+                LicenseBox.Text = path;
+                LicensePresetBox.SelectedIndex = 2;
+            }
+        };
+        OutputBrowseButton.Click += async (_, _) =>
+        {
+            var picker = new FileSavePicker();
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            picker.FileTypeChoices.Add("安装包", new List<string> { ".exe" });
+            picker.SuggestedFileName =
+                $"{(string.IsNullOrWhiteSpace(AppNameBox.Text) ? "My App" : AppNameBox.Text.Trim())}-Setup";
+            var file = await picker.PickSaveFileAsync();
+            if (file is not null) OutputBox.Text = file.Path;
+        };
+    }
+
+    private static string MitLicenseText(string holder) =>
+        $"MIT License\n\nCopyright (c) {DateTime.Now.Year} {holder}\n\n" +
+        "Permission is hereby granted, free of charge, to any person obtaining a copy\n" +
+        "of this software and associated documentation files (the \"Software\"), to deal\n" +
+        "in the Software without restriction, including without limitation the rights\n" +
+        "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n" +
+        "copies of the Software, and to permit persons to whom the Software is\n" +
+        "furnished to do so, subject to the following conditions:\n\n" +
+        "The above copyright notice and this permission notice shall be included in all\n" +
+        "copies or substantial portions of the Software.\n\n" +
+        "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n" +
+        "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n" +
+        "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n" +
+        "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n" +
+        "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n" +
+        "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n" +
+        "SOFTWARE.\n";
+
+    private string AppSlug()
+    {
+        var raw = string.IsNullOrWhiteSpace(AppNameBox.Text) ? "my-app" : AppNameBox.Text.Trim();
+        var slug = Regex.Replace(raw.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+        return slug.Length == 0 ? "my-app" : slug;
+    }
+
+    private void ApplyTemplate(int index)
+    {
+        var slug = AppSlug();
+        var pascal = string.Concat(slug.Split('-')
+            .Select(w => w.Length == 0 ? "" : char.ToUpperInvariant(w[0]) + w[1..]));
+        DesktopShortcutCheck.IsChecked = true;
+        StartMenuShortcutCheck.IsChecked = true;
+        AutostartCheck.IsChecked = index is 1 or 5;
+        if (index is 2 or 5)
+        {
+            AssocExtBox.Text = "." + slug.Replace("-", "");
+            AssocProgIdBox.Text = pascal + ".Document";
+        }
+        if (index == 5)
+        {
+            ProtocolBox.Text = slug.Replace("-", "");
+        }
+        DepWarCheck.IsChecked = index == 3;
+        DepDotnetCheck.IsChecked = index == 3;
+        DepWebView2Check.IsChecked = index == 4;
+        if (index != 3 && index != 4)
+        {
+            DepVcCheck.IsChecked = false;
+        }
+        ApplyInstallDirPreset();
+        StatusText.Text = "已套用模板，选项可再改。";
+    }
+
+    private void ApplyInstallDirPreset()
+    {
+        var name = string.IsNullOrWhiteSpace(AppNameBox.Text) ? "My App" : AppNameBox.Text.Trim();
+        var publisher = string.IsNullOrWhiteSpace(PublisherBox.Text)
+            ? "Publisher" : PublisherBox.Text.Trim();
+        InstallDirBox.Text = InstallDirPresetBox.SelectedIndex switch
+        {
+            1 => $@"{{ProgramFiles}}\{publisher}\{name}",
+            2 => $@"C:\Program Files (x86)\{name}",
+            _ => $@"{{ProgramFiles}}\{name}",
+        };
+        RefreshPreview();
+    }
+
+    private void ApplyComponentPreset()
+    {
+        foreach (var file in _files)
+        {
+            file.Component = ComponentPresetBox.SelectedIndex == 1
+                ? "core"
+                : file.Dest.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||
+                  file.Dest.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ||
+                  file.Dest.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) ||
+                  file.Dest.StartsWith("docs/", StringComparison.OrdinalIgnoreCase)
+                    ? "docs" : "core";
+        }
+        RenderFileList();
+        RefreshPreview();
     }
 
     private void FillSample()
@@ -215,6 +389,14 @@ public sealed partial class MainWindow : Window
         AssocExtBox.Text = ".hello";
         AssocProgIdBox.Text = "HelloApp.Document";
         ProtocolBox.Text = "helloapp";
+        TemplateBox.SelectedIndex = 5;
+        DepWarCheck.IsChecked = true;
+        DepDotnetCheck.IsChecked = true;
+        FeedPresetBox.SelectedIndex = 1;
+        FeedUrlBox.Text =
+            "https://github.com/example/hello-app/releases/latest/download/feed.json";
+        OutputBox.Text = @"C:\Users\Public\Desktop\Hello App-Setup.exe";
+        InstallDirBox.Text = @"{ProgramFiles}\Hello App";
         _files.Add(new FileItem { Source = "app/hello.txt", Dest = "hello.txt", Size = 616 });
         _files.Add(new FileItem
         {
@@ -445,6 +627,34 @@ public sealed partial class MainWindow : Window
             sb.AppendLine($"name = {Q(name)}");
             sb.AppendLine($"target = {Q(MainExeBox.Text.Trim())}");
         }
+        void Dependency(string id, string depName, string kind, string? minVersion)
+        {
+            sb.AppendLine();
+            sb.AppendLine("[[dependencies]]");
+            sb.AppendLine($"id = {Q(id)}");
+            sb.AppendLine($"name = {Q(depName)}");
+            sb.AppendLine($"kind = {Q(kind)}");
+            if (minVersion is not null)
+            {
+                sb.AppendLine($"min_version = {Q(minVersion)}");
+            }
+            sb.AppendLine("action = \"prompt\"");
+        }
+        if (DepWarCheck.IsChecked == true)
+            Dependency("windows-app-runtime", "Windows App Runtime", "windows-app-runtime", "2.7");
+        if (DepDotnetCheck.IsChecked == true)
+            Dependency("dotnet", ".NET Runtime", "dotnet", "10.0");
+        if (DepWebView2Check.IsChecked == true)
+            Dependency("webview2", "Microsoft Edge WebView2 Runtime", "webview2", null);
+        if (DepVcCheck.IsChecked == true)
+            Dependency("vcredist", "Microsoft Visual C++ Redistributable", "vcredist", "14.0");
+        if (!string.IsNullOrWhiteSpace(FeedUrlBox.Text))
+        {
+            sb.AppendLine();
+            sb.AppendLine("[update]");
+            sb.AppendLine($"feed_url = {Q(FeedUrlBox.Text.Trim())}");
+            sb.AppendLine($"channel = {Q(ChannelBox.SelectedIndex == 1 ? "beta" : "stable")}");
+        }
         sb.AppendLine();
         sb.AppendLine("[ui]");
         sb.AppendLine("mode = \"auto\"");
@@ -478,6 +688,14 @@ public sealed partial class MainWindow : Window
             StartMenuShortcutCheck.IsChecked = text.Contains("location = \"start_menu\"");
             AutostartCheck.IsChecked =
                 Regex.IsMatch(text, @"(?s)\[autostart\].*?enabled\s*=\s*true");
+            DepWarCheck.IsChecked = text.Contains("windows-app-runtime");
+            DepDotnetCheck.IsChecked = Regex.IsMatch(text, @"id\s*=\s*""dotnet""");
+            DepWebView2Check.IsChecked = text.Contains("webview2");
+            DepVcCheck.IsChecked = text.Contains("vcredist");
+            FeedUrlBox.Text = Get("feed_url");
+            FeedPresetBox.SelectedIndex = FeedUrlBox.Text.Length == 0 ? 0
+                : FeedUrlBox.Text.Contains("github.com") ? 1 : 2;
+            ChannelBox.SelectedIndex = Get("channel") == "beta" ? 1 : 0;
             AssocExtBox.Text = Get("extension");
             AssocProgIdBox.Text = Get("prog_id");
             ProtocolBox.Text = Get("scheme");
@@ -572,9 +790,12 @@ public sealed partial class MainWindow : Window
             Directory.CreateDirectory(workDir);
             var configPath = Path.Combine(workDir, "installer.toml");
             await File.WriteAllTextAsync(configPath, BuildToml(workDir));
-            var outPath = outputPath ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
-                $"{AppNameBox.Text.Trim()}-Setup.exe");
+            var outPath = outputPath ??
+                (!string.IsNullOrWhiteSpace(OutputBox.Text)
+                    ? OutputBox.Text.Trim()
+                    : Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                        $"{AppNameBox.Text.Trim()}-Setup.exe"));
             var args = $"build \"{configPath}\" --stub \"{stub}\" --out \"{outPath}\"";
             if (uiDir is not null)
             {

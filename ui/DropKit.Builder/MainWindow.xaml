@@ -36,6 +36,23 @@
                           HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Spacing="16" Padding="0,0,4,0">
 
+
+                    <Border Style="{StaticResource CardBorderStyle}" Padding="20,16">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="模板" Style="{StaticResource FieldLabelTextStyle}" />
+                            <ComboBox x:Name="TemplateBox" Header="应用类型"
+                                      HorizontalAlignment="Stretch"
+                                      AutomationProperties.AutomationId="TemplateBox">
+                                <ComboBoxItem Content="普通桌面应用" IsSelected="True" />
+                                <ComboBoxItem Content="带开机自启" />
+                                <ComboBoxItem Content="带文件关联" />
+                                <ComboBoxItem Content="WinUI 3 应用" />
+                                <ComboBoxItem Content="WebView2 应用" />
+                                <ComboBoxItem Content="完整（自启 + 关联 + 协议）" />
+                            </ComboBox>
+                        </StackPanel>
+                    </Border>
+
                     <Border Style="{StaticResource CardBorderStyle}" Padding="20,16">
                         <StackPanel Spacing="10">
                             <TextBlock Text="应用信息" Style="{StaticResource FieldLabelTextStyle}" />
@@ -45,6 +62,8 @@
                                     <ColumnDefinition Width="140" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
@@ -62,18 +81,88 @@
                                 <TextBox x:Name="AppIdBox" Grid.Row="1" Grid.Column="1"
                                          Header="应用 ID" PlaceholderText="my-app"
                                          AutomationProperties.AutomationId="AppIdBox" />
-                                <TextBox x:Name="MainExeBox" Grid.Row="2" Grid.Column="0"
+<Grid Grid.Row="2" Grid.Column="0" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="MainExeBox"
                                          Header="主程序" PlaceholderText="MyApp.exe"
                                          AutomationProperties.AutomationId="MainExeBox" />
+                                    <Button x:Name="MainExeBrowseButton" Content="浏览" Grid.Column="1"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.AutomationId="MainExeBrowseButton" />
+                                </Grid>
                                 <TextBox x:Name="InstallDirBox" Grid.Row="2" Grid.Column="1"
                                          Header="安装目录" PlaceholderText="{} {ProgramFiles}\My App"
                                          AutomationProperties.AutomationId="InstallDirBox" />
-                                <TextBox x:Name="IconBox" Grid.Row="3" Grid.Column="0"
+<Grid Grid.Row="3" Grid.Column="0" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="IconBox"
                                          Header="图标文件" PlaceholderText="可选，.ico / .png 路径"
                                          AutomationProperties.AutomationId="IconBox" />
-                                <TextBox x:Name="LicenseBox" Grid.Row="3" Grid.Column="1"
+                                    <Button x:Name="IconBrowseButton" Content="浏览" Grid.Column="1"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.AutomationId="IconBrowseButton" />
+                                </Grid>
+<Grid Grid.Row="3" Grid.Column="1" ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="LicenseBox"
                                          Header="许可文本" PlaceholderText="可选，文件路径"
                                          AutomationProperties.AutomationId="LicenseBox" />
+                                    <Button x:Name="LicenseBrowseButton" Content="浏览" Grid.Column="1"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.AutomationId="LicenseBrowseButton" />
+                                </Grid>
+
+                                <ComboBox x:Name="InstallDirPresetBox" Grid.Row="4" Grid.Column="0"
+                                          Header="安装目录预设" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="InstallDirPresetBox">
+                                    <ComboBoxItem Content="Program Files\应用名" IsSelected="True" />
+                                    <ComboBoxItem Content="Program Files\发布者\应用名" />
+                                    <ComboBoxItem Content="Program Files (x86)\应用名" />
+                                </ComboBox>
+                                <ComboBox x:Name="LicensePresetBox" Grid.Row="4" Grid.Column="1"
+                                          Header="许可模板" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="LicensePresetBox">
+                                    <ComboBoxItem Content="无" IsSelected="True" />
+                                    <ComboBoxItem Content="MIT" />
+                                    <ComboBoxItem Content="自定义文件" />
+                                </ComboBox>
+                                <ComboBox x:Name="ComponentPresetBox" Grid.Row="5" Grid.Column="0"
+                                          Header="组件预设" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="ComponentPresetBox">
+                                    <ComboBoxItem Content="核心 + 文档" IsSelected="True" />
+                                    <ComboBoxItem Content="单组件（全部核心）" />
+                                </ComboBox>
+                                <ComboBox x:Name="FeedPresetBox" Grid.Row="5" Grid.Column="1"
+                                          Header="更新来源" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="FeedPresetBox">
+                                    <ComboBoxItem Content="无" IsSelected="True" />
+                                    <ComboBoxItem Content="GitHub Releases" />
+                                    <ComboBoxItem Content="自定义 feed 地址" />
+                                </ComboBox>
+                            </Grid>
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="140" />
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="FeedUrlBox" Grid.Column="0"
+                                         Header="更新 feed 地址" PlaceholderText="https://…/feed.json"
+                                         AutomationProperties.AutomationId="FeedUrlBox" />
+                                <ComboBox x:Name="ChannelBox" Grid.Column="1"
+                                          Header="通道" HorizontalAlignment="Stretch"
+                                          AutomationProperties.AutomationId="ChannelBox">
+                                    <ComboBoxItem Content="stable" IsSelected="True" />
+                                    <ComboBoxItem Content="beta" />
+                                </ComboBox>
                             </Grid>
                         </StackPanel>
                     </Border>
@@ -105,7 +194,22 @@
                             <TextBlock Text="选项" Style="{StaticResource FieldLabelTextStyle}" />
                             <CheckBox x:Name="DesktopShortcutCheck" Content="桌面快捷方式" IsChecked="True" />
                             <CheckBox x:Name="StartMenuShortcutCheck" Content="开始菜单快捷方式" IsChecked="True" />
-                            <CheckBox x:Name="AutostartCheck" Content="开机自启" />
+                            <CheckBox x:Name="AutostartCheck" Content="开机自启"
+                                      AutomationProperties.AutomationId="AutostartCheck" />
+                            <TextBlock Text="依赖（安装前检测，缺失时提示）"
+                                       Style="{StaticResource SecondaryTextStyle}" />
+                            <StackPanel Orientation="Horizontal" Spacing="16">
+                                <CheckBox x:Name="DepWarCheck" Content="Windows App Runtime 2.7"
+                                          AutomationProperties.AutomationId="DepWarCheck" />
+                                <CheckBox x:Name="DepDotnetCheck" Content=".NET 10"
+                                          AutomationProperties.AutomationId="DepDotnetCheck" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="16">
+                                <CheckBox x:Name="DepWebView2Check" Content="WebView2"
+                                          AutomationProperties.AutomationId="DepWebView2Check" />
+                                <CheckBox x:Name="DepVcCheck" Content="VC++ 运行库"
+                                          AutomationProperties.AutomationId="DepVcCheck" />
+                            </StackPanel>
                             <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -178,6 +282,18 @@
                             <Button x:Name="SaveConfigButton" Content="保存配置"
                                     AutomationProperties.AutomationId="SaveConfigButton" />
                         </StackPanel>
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="OutputBox" Grid.Column="0"
+                                     Header="输出安装包" PlaceholderText="桌面\应用名-Setup.exe"
+                                     AutomationProperties.AutomationId="OutputBox" />
+                            <Button x:Name="OutputBrowseButton" Content="浏览" Grid.Column="1"
+                                    VerticalAlignment="Bottom"
+                                    AutomationProperties.AutomationId="OutputBrowseButton" />
+                        </Grid>
                         <Button x:Name="BuildButton" Content="生成安装包"
                                 HorizontalAlignment="Stretch"
                                 Style="{StaticResource WizardPrimaryButtonStyle}"

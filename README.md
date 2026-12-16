@@ -57,7 +57,7 @@
   界面的示例安装包约 2.77 MB：前端发布目录约 5.4 MiB（投影程序集
   发布时裁剪、去掉 PDB），压缩后随包分发。
 - `dropkit init` 生成配置模板，`validate` 校验配置，`inspect` 查看包内容（支持 `--json`），`feed` 生成更新清单，`sign` 给已打好的包补签。
-- 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，填应用信息与选项，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
+- 图形打包器 `DropKit.Builder.exe`：拖入文件或文件夹，应用类型、安装目录、组件、依赖、许可与更新来源都有预选可直接套用，图标、许可、主程序与输出路径都有浏览按钮，右侧实时预览安装器欢迎页，一键生成安装包并显示大小与 SHA-256。配置可保存、打开 TOML，与命令行互通。打包器需要 Windows App Runtime 2.7 与 .NET 10 运行时；没有运行时用命令行打包，功能一致。
 
 <p align="center"><img src="docs/screenshot-builder.png" width="840" alt="图形打包器"></p>
 
