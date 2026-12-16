@@ -153,8 +153,25 @@ function Assert-AgreeGate([string]$AgreeId, [string]$NextId) {
 function Invoke-Element($El) {
   $pattern = $null
   if ($El.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-    $pattern.Invoke()
-    return
+    try {
+      $pattern.Invoke()
+      return
+    } catch {
+      # UIA Invoke 偶发 Unrecognized error（完成页窗口正在关闭时
+      # 尤其常见）；等一拍后退回真实鼠标点击，元素已消失则视为
+      # 窗口已关、点击已生效。
+      Start-Sleep -Milliseconds 800
+      try {
+        $rect = $El.Current.BoundingRectangle
+        if ($rect.Width -gt 0 -and $rect.Height -gt 0) {
+          [DropKitMouse]::Click([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+        }
+        return
+      } catch {
+        Write-Host "Invoke 失败且元素已消失，按窗口关闭处理: $_"
+        return
+      }
+    }
   }
   $rect = $El.Current.BoundingRectangle
   [DropKitMouse]::Click([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))

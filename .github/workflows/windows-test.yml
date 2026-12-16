@@ -2041,7 +2041,7 @@ jobs:
             @{ Name = "Melo"; Repo = "Melo-Music"; Pattern = "Melo-Setup-*-x64.exe";
                MainExe = "Melo.exe"; Id = "com.wzyzy0v0.melo"; Publisher = "wzyzy0v0"; Kind = "dropkit" },
             @{ Name = "HaloLite"; Repo = "HaloLite"; Pattern = "HaloLite-Setup-*-x64.exe";
-               MainExe = "HaloLite.exe"; Id = "com.wzyzy0v0.halolite"; Publisher = "wzyzy0v0"; Kind = "inno" }
+               MainExe = "HaloLite.exe"; Id = "com.wzyzy0v0.halolite"; Publisher = "wzyzy0v0"; Kind = "embedded-zip" }
           )
           foreach ($app in $apps) {
             $release = Invoke-RestMethod "https://api.github.com/repos/wzyzy0v0/$($app.Repo)/releases/latest" -Headers @{ "User-Agent" = "dropkit-ci" }
@@ -2057,14 +2057,44 @@ jobs:
             if ($app.Kind -eq "dropkit") {
               Expect (Run $officialSetup @("/silent", "`"/dir=$officialDir`"")) 0 "$($app.Name) 官方包静默安装"
             } else {
-              Expect (Run $officialSetup @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "`"/DIR=$officialDir`"")) 0 "$($app.Name) 官方包静默安装"
+              # 官方安装器为自研 GUI（无静默参数），payload 是内嵌 zip：
+              # 按 EOCD 定位并提取，与官方安装释放的文件一致。
+              $extractPy = Join-Path $work "extract_payload.py"
+              @'
+          import io, struct, sys, zipfile
+          data = open(sys.argv[1], "rb").read()
+          pos = 0
+          found = None
+          while True:
+              i = data.find(b"PK\x05\x06", pos)
+              if i < 0:
+                  break
+              if i + 22 <= len(data):
+                  sig, disk, cddisk, n1, n2, cdsize, cdoff, clen = struct.unpack("<IHHHHIIH", data[i:i+22])
+                  start = i - cdsize - cdoff
+                  if 0 <= start < len(data) and data[start:start+2] == b"PK" and n2 > 0:
+                      found = (start, i + 22 + clen)
+              pos = i + 1
+          if not found:
+              sys.exit("embedded payload zip not found")
+          blob = data[found[0]:found[1]]
+          with zipfile.ZipFile(io.BytesIO(blob)) as z:
+              bad = z.testzip()
+              if bad:
+                  sys.exit(f"payload zip corrupt at {bad}")
+              z.extractall(sys.argv[2])
+              print(f"extracted {len(z.namelist())} files from embedded payload zip")
+          '@ | Set-Content $extractPy -Encoding ascii
+              New-Item -ItemType Directory -Force $officialDir | Out-Null
+              python $extractPy $officialSetup $officialDir
+              if ($LASTEXITCODE -ne 0) { throw "$($app.Name) 内嵌 payload 提取失败" }
             }
             if (-not (Test-Path (Join-Path $officialDir $app.MainExe))) { throw "$($app.Name) 官方安装主程序缺失" }
             # 收集 payload（排除卸载器与状态目录），作为迁移打包源
             $payload = Join-Path $work "payload"
             New-Item -ItemType Directory -Force $payload | Out-Null
             $files = Get-ChildItem $officialDir -Recurse -File | Where-Object {
-              $_.Name -notin @("uninstall.exe", "unins000.exe", "unins000.dat") -and
+              $_.Name -notin @("uninstall.exe", "Uninstall.exe", "unins000.exe", "unins000.dat") -and
               $_.FullName -notmatch "\\\.dropkit\\"
             }
             foreach ($file in $files) {
@@ -2078,10 +2108,8 @@ jobs:
             # 官方卸载（迁移验证不替换官方 Release，只取 payload）
             if ($app.Kind -eq "dropkit") {
               Expect (Run (Join-Path $officialDir "uninstall.exe") @("/silent")) 0 "$($app.Name) 官方卸载"
-            } else {
-              Expect (Run (Join-Path $officialDir "unins000.exe") @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")) 0 "$($app.Name) 官方卸载"
+              Wait-Gone (Join-Path $officialDir $app.MainExe) "$($app.Name) 官方卸载主程序"
             }
-            Wait-Gone (Join-Path $officialDir $app.MainExe) "$($app.Name) 官方卸载主程序"
             if (Test-Path $officialDir) { Remove-Item -Recurse -Force $officialDir }
             # 图标：从主程序提取，失败则无图标打包
             $iconLine = ""
