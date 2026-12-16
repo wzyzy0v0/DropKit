@@ -413,9 +413,8 @@ try {
     Click-Id "FinishButton" "existing-done" 60
   } elseif ($Mode -eq "existing-fallback") {
     Start-Sleep -Milliseconds 1000
+    # 回退向导无许可文本时跳过许可页
     Click-Id "1002" "existing-welcome" 90
-    Assert-AgreeGate "1079" "1002"
-    Click-Id "1002" "existing-license"
     Click-Id "1002" "existing-components"
     $dirValue = Get-Value "1005"
     Save-Screenshot "existing-dir"
