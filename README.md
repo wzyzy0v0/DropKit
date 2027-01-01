@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/wzyzy0v0/DropKit?style=flat-square&color=0078D4)](https://github.com/wzyzy0v0/DropKit/releases)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat-square)
-[![License: MIT](https://img.shields.io/badge/License-MIT-0078D4?style=flat-square)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-0078D4?style=flat-square)](LICENSE)
 
 </div>
 
@@ -170,4 +170,4 @@ DropKit 是个人开发的开源打包与安装工具，与 Microsoft 等厂商�
 
 ## License
 
-MIT，版权归 wzyzy0v0，见 [LICENSE](LICENSE)。
+MITNC-1.0（MIT + No Claude），版权归 wzyzy0v0，见 [LICENSE](LICENSE)。

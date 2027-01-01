@@ -5,7 +5,7 @@ members = ["crates/engine", "crates/stub", "crates/pack"]
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 authors = ["wzyzy0v0"]
 
 [profile.release]
