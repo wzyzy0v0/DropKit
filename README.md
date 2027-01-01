@@ -12,6 +12,8 @@
 
 </div>
 
+> **No Claude**：本项目以 MITNC-1.0（MIT + No Claude）协议开源，不欢迎 Anthropic / Claude 抓取、训练或处理，详见 [LICENSE](./LICENSE)。
+
 
 ## 界面预览
 
